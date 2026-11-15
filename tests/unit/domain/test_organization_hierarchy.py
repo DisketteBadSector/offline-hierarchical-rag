@@ -175,3 +175,124 @@ def test_rule_r08_root_and_knowledge_source_transfer_null_others_mandatory() -> 
             transfer=None,
         )
     assert exc_info2.value.rule_id == "R-08"
+
+
+def test_phase6_node_path_and_leaf_boundary_semantics() -> None:
+    from offline_rag.domain.organization import NodePath
+    from offline_rag.domain.shared import InvalidValueObjectError
+
+    path = NodePath(
+        (NodeIdentifier("N-000"), NodeIdentifier("N-100"), NodeIdentifier("N-200"))
+    )
+    assert path.root_node_id == NodeIdentifier("N-000")
+    assert path.target_node_id == NodeIdentifier("N-200")
+    assert path.depth == 2
+    assert path.contains("N-100") is True
+    assert str(path) == "N-000/N-100/N-200"
+
+    with pytest.raises(InvalidValueObjectError):
+        NodePath(())
+    with pytest.raises(InvalidValueObjectError):
+        NodePath((NodeIdentifier("N-000"), NodeIdentifier("N-000")))
+
+
+def test_phase6_hierarchy_application_workflows_and_leaf_transition() -> None:
+    from offline_rag.application import HierarchyApplicationService
+
+    uow = FixtureConfigLoader.bootstrap_in_memory_uow(FIXTURES_DIR)
+    svc = HierarchyApplicationService(uow)
+
+    # 1. Layer membership query
+    layer3, members3 = svc.get_layer_membership(LayerIndex(3))
+    assert layer3.name == "پروژه‌ها، تیم‌ها و گره‌های اجرایی"
+    assert {str(m.node_id) for m in members3} == {"N-300", "N-301"}
+
+    # 2. Ancestry path and subtree traversal
+    ancestry = svc.get_node_ancestry_path(NodeIdentifier("N-301"))
+    assert str(ancestry) == "N-000/N-100/N-200/N-301"
+    assert ancestry.depth == 3
+
+    subtree_n200 = svc.list_subtree_nodes(NodeIdentifier("N-200"))
+    assert [str(n.node_id) for n in subtree_n200] == ["N-300", "N-301", "N-400"]
+
+    # 3. Effective transfer rule resolution (merging node extra fields & excluded topics)
+    eff_rule = svc.get_effective_transfer_rule(NodeIdentifier("N-300"))
+    assert eff_rule.target_layer_index == LayerIndex(2)
+    assert "methods" in eff_rule.required_fields
+    assert "test_notes" in eff_rule.required_fields
+
+    # 4. Node update and terminal LEAF boundary transition (R-04 enforcement)
+    # N-200 has children -> cannot become LEAF
+    with pytest.raises(HierarchyRuleViolationError) as exc_info:
+        svc.mark_node_as_leaf(NodeIdentifier("N-200"))
+    assert exc_info.value.rule_id == "R-04"
+
+    # N-300 has no children -> can be updated and marked as LEAF
+    updated_n300 = svc.update_node(
+        NodeIdentifier("N-300"),
+        name="تیم پروژه پ (بازنگری‌شده)",
+        activity_domain="پیاده‌سازی هسته RAG آفلاین",
+        boundary_type=BoundaryType.LEAF,
+        attributes={"team_size": "6", "location": "سایت الف"},
+    )
+    assert updated_n300.is_leaf is True
+    assert updated_n300.tracks_internal_substructure is False
+    assert updated_n300.can_have_children is False
+    assert updated_n300.can_transfer_upward is True
+    assert updated_n300.attributes["team_size"] == "6"
+
+    # Once N-300 is LEAF, registering a child under N-300 must fail with R-04
+    with pytest.raises(HierarchyRuleViolationError) as exc_info2:
+        svc.register_node(
+            Node(
+                node_id=NodeIdentifier("N-402"),
+                name="آرشیو غیرمجاز زیر برگ",
+                layer_index=LayerIndex(4),
+                parent_node_id=NodeIdentifier("N-300"),
+                activity_domain="مخزن",
+                boundary_type=BoundaryType.KNOWLEDGE_SOURCE,
+                transfer=None,
+            )
+        )
+    assert exc_info2.value.rule_id == "R-04"
+
+
+def test_phase6_layer_transfer_rule_topics_and_node_overrides() -> None:
+    from offline_rag.domain.shared import InvalidValueObjectError
+
+    # Overlapping required and excluded topics in LayerTransferRule is rejected
+    with pytest.raises(InvalidValueObjectError):
+        LayerTransferRule(
+            target_layer_index=LayerIndex(1),
+            detail_level=TransferDetailLevel("managerial"),
+            required_fields=("project_status",),
+            max_length=4000,
+            required_topics=("security", "budget"),
+            excluded_topics=("budget",),
+        )
+
+    base_rule = LayerTransferRule(
+        target_layer_index=LayerIndex(1),
+        detail_level=TransferDetailLevel("managerial"),
+        required_fields=("project_status",),
+        max_length=4000,
+        required_topics=("security", "raw_logs"),
+        excluded_topics=("internal_drafts",),
+    )
+    node = Node(
+        node_id=NodeIdentifier("N-205"),
+        name="واحد مهندسی ج",
+        layer_index=LayerIndex(2),
+        parent_node_id=NodeIdentifier("N-100"),
+        activity_domain="مهندسی نرم‌افزار",
+        boundary_type=BoundaryType.INTERMEDIATE,
+        transfer=NodeTransferConfig(
+            rule_layer_index=LayerIndex(1),
+            extra_required_fields=("architecture_risks",),
+            excluded_topics=("raw_logs",),
+        ),
+    )
+    merged = node.resolve_effective_transfer_rule(base_rule)
+    assert merged.required_fields == ("project_status", "architecture_risks")
+    assert merged.required_topics == ("security",)
+    assert merged.excluded_topics == ("internal_drafts", "raw_logs")

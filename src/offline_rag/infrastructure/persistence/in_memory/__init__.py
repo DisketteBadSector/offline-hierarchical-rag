@@ -51,6 +51,7 @@ from offline_rag.domain.shared.value_objects import (
     NodeIdentifier,
     SimilarityScore,
     VersionTag,
+    normalize_persian_text,
 )
 from offline_rag.domain.transfer import (
     TransferPackage,
@@ -485,7 +486,8 @@ class DeterministicMockEmbeddingAdapter(EmbeddingModelPort):
         self._dimension = dimension
 
     def embed_text(self, text: str) -> tuple[float, ...]:
-        tokens = [t.strip(".,،؛:؟!()[]{}") for t in text.split() if t.strip()]
+        cleaned = normalize_persian_text(text)
+        tokens = [t.strip(".,،؛:؟!()[]{}") for t in cleaned.split() if t.strip()]
         vec = [0.0] * self._dimension
         if not tokens:
             vec[0] = 1.0

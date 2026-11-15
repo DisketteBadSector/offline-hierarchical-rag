@@ -49,9 +49,15 @@ def test_chunk_context_boundary_offsets_are_monotonic() -> None:
         inherited_metadata=_meta(),
     )
     assert len(chunks) >= 2
-    for chk in chunks:
+    for idx, chk in enumerate(chunks):
         assert chk.context_boundary_end > chk.context_boundary_start
         assert chk.context_boundary_end - chk.context_boundary_start == len(chk.text)
+        if idx > 0:
+            assert chk.context_boundary_start > chunks[idx - 1].context_boundary_start
+            # Consecutive chunks within the same section must share word-safe overlap
+            prev_words = set(chunks[idx - 1].text.split())
+            curr_words = set(chk.text.split())
+            assert prev_words & curr_words
 
 
 def test_chunker_never_exceeds_max_chars_after_overlap_added() -> None:

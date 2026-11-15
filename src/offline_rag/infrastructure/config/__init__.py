@@ -225,6 +225,12 @@ class FixtureConfigLoader:
                     max_length=max_len,
                     min_judge_score=JudgeThreshold(min_acceptable_score=min_score),
                     usage_scope=usage_scope,
+                    required_topics=tuple(str(t) for t in item.get("requiredTopics", [])),
+                    excluded_topics=tuple(str(t) for t in item.get("excludedTopics", [])),
+                    preferred_output_format=str(
+                        item.get("preferredOutputFormat", "structured_json")
+                    ),
+                    citation_requirement=str(item.get("citationRequirement", "mandatory")),
                 )
             )
         return tuple(rules)
@@ -269,7 +275,16 @@ class FixtureConfigLoader:
                     extra_required_fields=tuple(
                         str(f) for f in t_raw.get("extraRequiredFields", [])
                     ),
+                    excluded_topics=tuple(
+                        str(t) for t in t_raw.get("excludedTopics", [])
+                    ),
                 )
+            raw_attrs = n_item.get("attributes")
+            attrs = (
+                {str(k): str(v) for k, v in raw_attrs.items()}
+                if isinstance(raw_attrs, dict)
+                else None
+            )
             nodes.append(
                 Node(
                     node_id=n_id,
@@ -280,6 +295,7 @@ class FixtureConfigLoader:
                     boundary_type=b_type,
                     confidentiality=str(n_item.get("confidentiality", "internal")),
                     transfer=transfer_cfg,
+                    attributes=attrs,
                 )
             )
 

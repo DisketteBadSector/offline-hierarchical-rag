@@ -609,3 +609,21 @@ class MetadataRecord:
                 if str(actual) != str(expected):
                     return False
         return True
+
+    def diff_fields(self, other: MetadataRecord) -> tuple[str, ...]:
+        """Return descriptive metadata fields that differ between two MetadataRecords (Section 7.7)."""
+        compared = (
+            "domain",
+            "sub_domain",
+            "document_type",
+            "confidentiality",
+            "author_or_owner",
+            "project_id",
+            "priority",
+            "tags",
+        )
+        return tuple(
+            field_name
+            for field_name in compared
+            if getattr(self, field_name) != getattr(other, field_name)
+        )

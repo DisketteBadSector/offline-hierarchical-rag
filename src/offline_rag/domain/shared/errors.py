@@ -13,7 +13,7 @@ class DomainValidationError(DomainError):
     """Raised when a domain invariant or validation rule is violated."""
 
 
-class InvalidValueObjectError(DomainValidationError):
+class InvalidValueObjectError(DomainValidationError, ValueError):
     """Raised when a Value Object is constructed with invalid values."""
 
 

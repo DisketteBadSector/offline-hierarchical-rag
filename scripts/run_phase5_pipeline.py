@@ -31,7 +31,6 @@ import json
 import sys
 import time
 import traceback
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -348,18 +347,12 @@ def run_update_cycle(
         v2 = item.active_version_tag.next_version()
         mutated_metadata = item.metadata.with_active_version(v2)
         mutated_chunks = tuple(
-            type(chk)(
-                chunk_id=f"{item_id}:{v2.tag}:chk-{idx:04d}",
-                source_item_id=item_id,
-                version_tag=v2,
-                sequence_index=idx,
-                text=_mutate_text(chk.text),
+            chk.with_version(
+                v2,
                 inherited_metadata=mutated_metadata,
-                source_reference=replace(chk.source_reference, version_id=v2.tag),
-                context_boundary_start=chk.context_boundary_start,
-                context_boundary_end=chk.context_boundary_end,
+                text=_mutate_text(chk.text),
             )
-            for idx, chk in enumerate(item.active_chunks)
+            for chk in item.active_chunks
         )
 
         # 3. Apply update via application service

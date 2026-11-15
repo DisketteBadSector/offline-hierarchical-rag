@@ -23,20 +23,26 @@ from offline_rag.domain.knowledge import (
     DuplicateDetectionResult,
     KnowledgeChunk,
     KnowledgeItem,
+    MetadataRecord,
 )
 from offline_rag.domain.organization import (
+    BoundaryType,
     Layer,
     LayerTransferRule,
     Node,
+    NodePath,
+    NodeTransferConfig,
     OrganizationHierarchyValidator,
 )
 from offline_rag.domain.shared.errors import EntityNotFoundError, HierarchyRuleViolationError
-from offline_rag.domain.shared.value_objects import NodeIdentifier, VersionTag
+from offline_rag.domain.shared.value_objects import LayerIndex, NodeIdentifier, VersionTag
 from offline_rag.domain.transfer import TransferDeliveryResolution, TransferPackage
+
+_UNSET = object()
 
 
 class HierarchyApplicationService:
-    """Application service for registering and validating organizational Layers and Nodes."""
+    """Application service for organizational Layer registry, Node definitions, boundaries, and transfer rules (Phase 6)."""
 
     def __init__(self, uow: UnitOfWork) -> None:
         self._uow = uow
@@ -59,6 +65,119 @@ class HierarchyApplicationService:
             for node in nodes:
                 self._uow.nodes.save(node)
             self._uow.commit()
+
+    def register_node(self, node: Node) -> Node:
+        """Register a new Node into an existing hierarchy after validating R-01..R-08."""
+        layers = self._uow.layers.list_layers()
+        rules = self._uow.layers.list_transfer_rules()
+        existing_nodes = [n for n in self._uow.nodes.list_all() if n.node_id != node.node_id]
+        OrganizationHierarchyValidator.validate_hierarchy(
+            layers=layers,
+            nodes=[*existing_nodes, node],
+            transfer_rules=rules,
+        )
+        with self._uow:
+            self._uow.nodes.save(node)
+            self._uow.commit()
+        return node
+
+    def update_node(
+        self,
+        node_id: NodeIdentifier,
+        *,
+        name: str | None = None,
+        activity_domain: str | None = None,
+        confidentiality: str | None = None,
+        boundary_type: BoundaryType | str | None = None,
+        transfer: NodeTransferConfig | None | object = _UNSET,
+        attributes: Mapping[str, str] | None = None,
+    ) -> Node:
+        """Update an existing Node's definition, enforcing R-04 if children already exist."""
+        node = self._uow.nodes.get_by_id(node_id)
+        if node is None:
+            raise EntityNotFoundError(f"Node '{node_id}' not found.")
+
+        children = self._uow.nodes.list_children(node_id)
+        if boundary_type is not None:
+            parsed_btype = (
+                boundary_type
+                if isinstance(boundary_type, BoundaryType)
+                else BoundaryType(str(boundary_type))
+            )
+            if children and parsed_btype in (BoundaryType.LEAF, BoundaryType.KNOWLEDGE_SOURCE):
+                raise HierarchyRuleViolationError(
+                    "R-04",
+                    f"Node '{node_id}' has {len(children)} child node(s) and cannot become {parsed_btype.value}.",
+                )
+
+        node.update_definition(
+            name=name,
+            activity_domain=activity_domain,
+            confidentiality=confidentiality,
+            boundary_type=boundary_type,
+            transfer=transfer,
+            attributes=attributes,
+        )
+        OrganizationHierarchyValidator.validate_hierarchy(
+            layers=self._uow.layers.list_layers(),
+            nodes=self._uow.nodes.list_all(),
+            transfer_rules=self._uow.layers.list_transfer_rules(),
+        )
+        with self._uow:
+            self._uow.nodes.save(node)
+            self._uow.commit()
+        return node
+
+    def mark_node_as_leaf(self, node_id: NodeIdentifier) -> Node:
+        """Mark an existing child-free node as a terminal LEAF boundary (Section 6.2 & 19.1)."""
+        return self.update_node(node_id, boundary_type=BoundaryType.LEAF)
+
+    def get_node_ancestry_path(self, node_id: NodeIdentifier) -> NodePath:
+        """Return the root-to-node ancestry path (NodePath) for ``node_id``."""
+        return OrganizationHierarchyValidator.resolve_node_path(
+            node_id=node_id,
+            nodes=self._uow.nodes.list_all(),
+        )
+
+    def list_subtree_nodes(self, root_node_id: NodeIdentifier) -> tuple[Node, ...]:
+        """Return all descendant nodes beneath ``root_node_id`` ordered by LayerIndex."""
+        if self._uow.nodes.get_by_id(root_node_id) is None:
+            raise EntityNotFoundError(f"Node '{root_node_id}' not found.")
+        descendants: list[Node] = []
+        queue: list[NodeIdentifier] = [root_node_id]
+        while queue:
+            current_id = queue.pop(0)
+            for child in self._uow.nodes.list_children(current_id):
+                descendants.append(child)
+                queue.append(child.node_id)
+        descendants.sort(key=lambda n: (n.layer_index.value, str(n.node_id)))
+        return tuple(descendants)
+
+    def get_layer_membership(self, layer_index: LayerIndex) -> tuple[Layer, tuple[Node, ...]]:
+        """Return the Layer entity and all member Nodes belonging to ``layer_index``."""
+        layer = self._uow.layers.get_by_index(layer_index)
+        if layer is None:
+            raise EntityNotFoundError(f"Layer {layer_index.value} not found.")
+        members = tuple(self._uow.nodes.list_by_layer(layer_index))
+        return layer, members
+
+    def get_effective_transfer_rule(self, node_id: NodeIdentifier) -> LayerTransferRule:
+        """Resolve the merged LayerTransferRule applicable to ``node_id``'s upward transfer."""
+        node = self._uow.nodes.get_by_id(node_id)
+        if node is None:
+            raise EntityNotFoundError(f"Node '{node_id}' not found.")
+        if node.transfer is None:
+            raise HierarchyRuleViolationError(
+                "R-08",
+                f"Node '{node_id}' ({node.boundary_type.value}) does not transfer packages upward.",
+            )
+        base_rule = self._uow.layers.get_transfer_rule(node.transfer.rule_layer_index)
+        if base_rule is None:
+            raise HierarchyRuleViolationError(
+                "R-07",
+                f"Missing transfer rule for target layer {node.transfer.rule_layer_index.value}.",
+            )
+        return node.resolve_effective_transfer_rule(base_rule)
 
 
 class KnowledgeApplicationService:
@@ -91,6 +210,7 @@ class KnowledgeApplicationService:
         change_reason: str,
         chunks: Iterable[KnowledgeChunk] = (),
         diff_summary: str | None = None,
+        updated_metadata: MetadataRecord | None = None,
     ) -> KnowledgeItem:
         """Create a new active version on an existing KnowledgeItem and re-index active chunks."""
         with self._uow:
@@ -102,6 +222,7 @@ class KnowledgeApplicationService:
                 change_reason=change_reason,
                 chunks=chunks,
                 diff_summary=diff_summary,
+                updated_metadata=updated_metadata,
             )
             self._uow.knowledge.save(item)
             self._index_active_chunks(item)
@@ -112,8 +233,9 @@ class KnowledgeApplicationService:
         self,
         item_id: str,
         content_hash: str,
-        candidate_chunks: tuple[KnowledgeChunk, ...],
+        candidate_chunks: Sequence[KnowledgeChunk],
         deduplication_service: KnowledgeDeduplicationService | None = None,
+        candidate_metadata: MetadataRecord | None = None,
     ) -> DuplicateDetectionResult:
         """Phase 5: run duplicate/overlap detection excluding the item being updated."""
         item = self._uow.knowledge.get_by_id(item_id)
@@ -130,14 +252,18 @@ class KnowledgeApplicationService:
             candidate_chunks=candidate_chunks,
             content_hash=content_hash,
             exclude_item_id=item_id,
+            candidate_metadata=candidate_metadata,
         )
 
     def _index_active_chunks(self, item: KnowledgeItem) -> None:
         if self._vector_index is None or self._embedding_port is None:
             return
         self._vector_index.remove_item_chunks(item.item_id)
-        for chunk in item.active_chunks:
-            vec = self._embedding_port.embed_text(chunk.text)
+        active = item.active_chunks
+        if not active:
+            return
+        vecs = self._embedding_port.embed_batch([c.text for c in active])
+        for chunk, vec in zip(active, vecs):
             self._vector_index.index_chunk(chunk, vec)
 
 

@@ -13,15 +13,18 @@ from offline_rag.application.ports import (
     VectorIndexPort,
 )
 from offline_rag.application.services import (
+    DeduplicationPolicy,
     DocumentIngestionResult,
     DocumentIngestionService,
     HierarchyApplicationService,
     KnowledgeApplicationService,
+    KnowledgeDeduplicationService,
     TransferApplicationService,
 )
 
 __all__ = [
     "CSVTransferExporterPort",
+    "DeduplicationPolicy",
     "DocumentExtractorPort",
     "DocumentIngestionResult",
     "DocumentIngestionService",
@@ -29,6 +32,7 @@ __all__ = [
     "EmbeddingModelPort",
     "HierarchyApplicationService",
     "KnowledgeApplicationService",
+    "KnowledgeDeduplicationService",
     "LLMModelPort",
     "LVMModelPort",
     "LvmLayoutAssistantPort",

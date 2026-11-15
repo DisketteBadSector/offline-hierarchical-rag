@@ -5,8 +5,10 @@ from offline_rag.domain.organization.entities import (
     Layer,
     LayerTransferRule,
     Node,
+    NodePath,
     NodeRegisteredEvent,
     NodeTransferConfig,
+    NodeUpdatedEvent,
     OrganizationHierarchyValidator,
 )
 from offline_rag.domain.organization.repositories import LayerRepository, NodeRepository
@@ -20,8 +22,10 @@ __all__ = [
     "LayerTransferRule",
     "Node",
     "NodeIdentifier",
+    "NodePath",
     "NodeRegisteredEvent",
     "NodeRepository",
     "NodeTransferConfig",
+    "NodeUpdatedEvent",
     "OrganizationHierarchyValidator",
 ]

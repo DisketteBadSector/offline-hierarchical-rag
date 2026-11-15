@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from typing import Iterable, Sequence
@@ -18,6 +19,7 @@ from offline_rag.domain.shared.value_objects import (
     MetadataRecord,
     NodeIdentifier,
     VersionTag,
+    normalize_persian_text,
 )
 
 
@@ -287,6 +289,43 @@ class KnowledgeChunk(Entity):
         """Return canonical source reference string (item + version + page/chunk)."""
         return self._source_reference.to_citation_string(sequence_index=self._sequence_index)
 
+    @property
+    def normalized_text(self) -> str:
+        """Return normalized Persian/English chunk text for deduplication and lexical comparison."""
+        return normalize_persian_text(self._text)
+
+    @property
+    def content_hash(self) -> str:
+        """Return SHA-256 hex digest of normalized chunk text."""
+        return hashlib.sha256(self.normalized_text.encode("utf-8")).hexdigest()
+
+    def with_version(
+        self,
+        version_tag: VersionTag,
+        inherited_metadata: MetadataRecord | None = None,
+        text: str | None = None,
+    ) -> KnowledgeChunk:
+        """Return a new KnowledgeChunk bound to ``version_tag`` preserving source attribution."""
+        new_text = text.strip() if isinstance(text, str) and text.strip() else self._text
+        new_meta = (
+            inherited_metadata.with_active_version(version_tag)
+            if inherited_metadata is not None
+            else self._inherited_metadata.with_active_version(version_tag)
+        )
+        new_ref = replace(self._source_reference, version_id=version_tag.tag)
+        new_id = f"{self._source_item_id}:{version_tag.tag}:chk-{self._sequence_index:04d}"
+        return KnowledgeChunk(
+            chunk_id=new_id,
+            source_item_id=self._source_item_id,
+            version_tag=version_tag,
+            sequence_index=self._sequence_index,
+            text=new_text,
+            inherited_metadata=new_meta,
+            source_reference=new_ref,
+            context_boundary_start=self._context_boundary_start,
+            context_boundary_end=self._context_boundary_start + len(new_text),
+        )
+
 
 class KnowledgeVersion(Entity):
     """Specific version of a KnowledgeItem preserving immutable audit history (Section 7.6)."""
@@ -542,21 +581,42 @@ class KnowledgeItem(AggregateRoot):
         chunks: Iterable[KnowledgeChunk] = (),
         diff_summary: str | None = None,
         custom_tag: str | None = None,
+        updated_metadata: MetadataRecord | None = None,
     ) -> KnowledgeVersion:
         """Create a new active version while preserving all previous versions as inactive."""
         current_active = self.active_version
         next_tag = current_active.version_tag.next_version(tag=custom_tag)
-        updated_metadata = self._metadata.with_active_version(next_tag)
+        if updated_metadata is not None:
+            if updated_metadata.node_id != self._scope.owner_node_id:
+                raise InvariantViolationError(
+                    f"Updated metadata node_id ({updated_metadata.node_id}) must match "
+                    f"KnowledgeItem owner_node_id ({self._scope.owner_node_id})."
+                )
+            base_meta = replace(
+                updated_metadata,
+                initial_version_tag=self._metadata.initial_version_tag,
+                initial_version_id=self._metadata.initial_version_id,
+            )
+            next_meta = base_meta.with_active_version(next_tag)
+        else:
+            next_meta = self._metadata.with_active_version(next_tag)
+
+        bound_chunks = tuple(
+            ch
+            if ch.version_tag == next_tag or ch.source_item_id != self._item_id
+            else ch.with_version(next_tag, inherited_metadata=next_meta)
+            for ch in chunks
+        )
 
         new_version = KnowledgeVersion(
             knowledge_item_id=self._item_id,
             version_tag=next_tag,
             content_hash=content_hash,
             change_reason=change_reason,
-            metadata_snapshot=updated_metadata,
+            metadata_snapshot=next_meta,
             previous_version_tag=current_active.version_tag,
             is_active=True,
-            chunks=chunks,
+            chunks=bound_chunks,
             diff_summary=diff_summary,
         )
 
@@ -564,7 +624,7 @@ class KnowledgeItem(AggregateRoot):
             v._deactivate()
 
         self._versions.append(new_version)
-        self._metadata = updated_metadata
+        self._metadata = next_meta
         self.record_event(
             KnowledgeVersionCreatedEvent(
                 knowledge_item_id=self._item_id,

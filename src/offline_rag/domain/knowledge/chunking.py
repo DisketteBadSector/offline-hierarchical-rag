@@ -269,14 +269,20 @@ class KnowledgeChunker:
             if not segment_text:
                 continue
 
-            pieces = self._split_preserving_sentences_and_words(segment_text, max_chars)
+            piece_budget = (
+                max(20, max_chars - overlap_chars - 1)
+                if len(segment_text) > max_chars and overlap_chars > 0
+                else max_chars
+            )
+            pieces = self._split_preserving_sentences_and_words(segment_text, piece_budget)
             prev_piece_text = ""
 
             for piece in pieces:
                 overlap_prefix = ""
                 if prev_piece_text and overlap_chars > 0:
+                    allowed_overlap = min(overlap_chars, max(0, max_chars - len(piece) - 1))
                     candidate_overlap = self._compute_word_safe_overlap(
-                        prev_piece_text, overlap_chars
+                        prev_piece_text, allowed_overlap
                     )
                     if candidate_overlap and len(candidate_overlap) + 1 + len(piece) <= max_chars:
                         overlap_prefix = candidate_overlap
