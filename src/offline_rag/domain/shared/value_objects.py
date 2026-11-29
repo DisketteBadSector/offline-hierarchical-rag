@@ -55,6 +55,15 @@ def normalize_persian_text(text: str) -> str:
     return " ".join(normalized.strip().split())
 
 
+def compute_persian_token_similarity(text_a: str, text_b: str) -> float:
+    """Compute Jaccard token similarity on normalized Persian/English text in [0.0, 1.0]."""
+    tokens_a = set(normalize_persian_text(text_a).lower().split())
+    tokens_b = set(normalize_persian_text(text_b).lower().split())
+    if not tokens_a or not tokens_b:
+        return 0.0
+    return round(len(tokens_a & tokens_b) / len(tokens_a | tokens_b), 6)
+
+
 @dataclass(frozen=True, order=True)
 class NodeIdentifier:
     """1. Stable identifier for an organizational Node (e.g. 'N-000', 'N-301')."""

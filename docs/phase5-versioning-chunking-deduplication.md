@@ -38,3 +38,11 @@
 | **تکرار نزدیک (`NEAR`)** | محاسبه دسته‌ای Embedding (`embed_batch`) و شباهت کسینوسی قطعات `>= near_duplicate_threshold` | `near_duplicate_matches` (تجمیع تمام `matched_chunk_ids` به ازای هر سند) |
 | **هم‌پوشانی بخشی (`OVERLAP`)** | شباهت کسینوسی قطعات در بازه `[overlap_threshold, near_duplicate_threshold)` بدون تکرار اسناد ثبت‌شده در `NEAR` | `overlap_matches` |
 | **تفاوت فراداده در اقلام تکراری** | مقایسه فیلدهای توصیفی فراداده از طریق `MetadataRecord.diff_fields` | `metadata_divergent=True`، `differing_metadata_fields` و `has_metadata_divergence` |
+
+---
+
+## ۴. به‌روزرسانی‌های پایداری و بهینه‌سازی (`SQLite + FTS5` و آماده‌سازی فاز ۷/۸)
+
+- **پایداری ACID روی دیسک (`SqliteUnitOfWork`, `SqliteVectorIndex`, `LocalFilesystemDocumentStorage`):** افزودن پیاده‌سازی استاندارد `sqlite3` (حالت `WAL` + `FTS5` + بردارهای `float32` BLOB) و ذخیره‌ساز فایل محلی با محافظت در برابر Path Traversal و محاسبه SHA-256.
+- **بازاستفاده از بردارهای کش‌شده (`VectorIndexPort.get_item_vectors`):** در [`KnowledgeDeduplicationService`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/application/services/knowledge_deduplication_service.py)، بردار قطعات موجود از `VectorIndexPort` خوانده می‌شوند تا فقط قطعات کاندید جدید Embedding شوند.
+- **به‌روزرسانی اتمیک بردارها و دانش مشتق‌شده:** در [`KnowledgeApplicationService._index_active_chunks`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/application/services/__init__.py) محاسبه بردار پیش از پاک‌کردن نسخه قبلی انجام می‌شود؛ همچنین متد [`KnowledgeItem.from_generated_answer`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/domain/knowledge/entities.py#L646-L703) برای ثبت پاسخ‌های تاییدشده به‌عنوان دانش `v1` اضافه شد.

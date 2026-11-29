@@ -14,6 +14,11 @@ from offline_rag.application.services.document_ingestion_service import (
     DocumentIngestionResult,
     DocumentIngestionService,
 )
+from offline_rag.application.services.issue_application_service import (
+    IssueApplicationService,
+    IssueCreationResult,
+    parse_llm_json_object,
+)
 from offline_rag.application.services.knowledge_deduplication_service import (
     DeduplicationPolicy,
     KnowledgeDeduplicationService,
@@ -35,7 +40,12 @@ from offline_rag.domain.organization import (
     OrganizationHierarchyValidator,
 )
 from offline_rag.domain.shared.errors import EntityNotFoundError, HierarchyRuleViolationError
-from offline_rag.domain.shared.value_objects import LayerIndex, NodeIdentifier, VersionTag
+from offline_rag.domain.shared.value_objects import (
+    CONFIDENTIALITY_RANK,
+    LayerIndex,
+    NodeIdentifier,
+    VersionTag,
+)
 from offline_rag.domain.transfer import TransferDeliveryResolution, TransferPackage
 
 _UNSET = object()
@@ -62,7 +72,7 @@ class HierarchyApplicationService:
                 self._uow.layers.save_transfer_rule(rule)
             for layer in layers:
                 self._uow.layers.save_layer(layer)
-            for node in nodes:
+            for node in sorted(nodes, key=lambda n: n.layer_index.value):
                 self._uow.nodes.save(node)
             self._uow.commit()
 
@@ -152,6 +162,22 @@ class HierarchyApplicationService:
                 queue.append(child.node_id)
         descendants.sort(key=lambda n: (n.layer_index.value, str(n.node_id)))
         return tuple(descendants)
+
+    def resolve_readable_knowledge_node_ids(
+        self, node_id: NodeIdentifier
+    ) -> tuple[NodeIdentifier, ...]:
+        node = self._uow.nodes.get_by_id(node_id)
+        if node is None:
+            raise EntityNotFoundError(f"Node '{node_id}' not found.")
+        ceiling = CONFIDENTIALITY_RANK[node.confidentiality]
+        readable = [node_id]
+        for child in self._uow.nodes.list_children(node_id):
+            if (
+                child.boundary_type == BoundaryType.KNOWLEDGE_SOURCE
+                and CONFIDENTIALITY_RANK[child.confidentiality] <= ceiling
+            ):
+                readable.append(child.node_id)
+        return tuple(readable)
 
     def get_layer_membership(self, layer_index: LayerIndex) -> tuple[Layer, tuple[Node, ...]]:
         """Return the Layer entity and all member Nodes belonging to ``layer_index``."""
@@ -258,11 +284,9 @@ class KnowledgeApplicationService:
     def _index_active_chunks(self, item: KnowledgeItem) -> None:
         if self._vector_index is None or self._embedding_port is None:
             return
-        self._vector_index.remove_item_chunks(item.item_id)
         active = item.active_chunks
-        if not active:
-            return
-        vecs = self._embedding_port.embed_batch([c.text for c in active])
+        vecs = self._embedding_port.embed_batch([c.text for c in active]) if active else ()
+        self._vector_index.remove_item_chunks(item.item_id)
         for chunk, vec in zip(active, vecs):
             self._vector_index.index_chunk(chunk, vec)
 
@@ -274,9 +298,13 @@ class TransferApplicationService:
         self,
         uow: UnitOfWork,
         csv_exporter: CSVTransferExporterPort | None = None,
+        vector_index: VectorIndexPort | None = None,
+        embedding_port: EmbeddingModelPort | None = None,
     ) -> None:
         self._uow = uow
         self._csv_exporter = csv_exporter
+        self._vector_index = vector_index
+        self._embedding_port = embedding_port
 
     def prepare_and_judge_package(
         self,
@@ -340,6 +368,42 @@ class TransferApplicationService:
             )
             pkg.apply_judge_score(judge_score)
             self._uow.transfers.save(pkg)
+
+            if pkg.is_accepted:
+                parent_node = self._uow.nodes.get_by_id(node.parent_node_id)
+                parent_conf = parent_node.confidentiality if parent_node else "internal"
+                parent_domain = (
+                    parent_node.activity_domain if parent_node else node.activity_domain
+                )
+                summary_lines = [
+                    f"گزارش انتقال تاییدشده از گره {source_node_id} در فاز {reporting_phase}:"
+                ]
+                for sec_key, sec_val in pkg.payload_sections.items():
+                    summary_lines.append(f"- {sec_key}: {sec_val}")
+                derived_item = KnowledgeItem.from_generated_answer(
+                    item_id=f"TRK-{pkg.package_id}",
+                    title=f"بسته انتقال {pkg.package_id} ({source_node_id} -> {node.parent_node_id})",
+                    answer_text="\n".join(summary_lines),
+                    owner_node_id=node.parent_node_id,
+                    domain=parent_domain,
+                    source_citations=pkg.source_references,
+                    confidentiality=parent_conf,
+                    author_or_owner=str(source_node_id),
+                    document_type="transfer_package_summary",
+                    tags=("derived", "transfer-summary", reporting_phase),
+                )
+                self._uow.knowledge.save(derived_item)
+                if self._vector_index is not None and self._embedding_port is not None:
+                    active_chunks = derived_item.active_chunks
+                    vecs = (
+                        self._embedding_port.embed_batch([c.text for c in active_chunks])
+                        if active_chunks
+                        else ()
+                    )
+                    self._vector_index.remove_item_chunks(derived_item.item_id)
+                    for chk, vec in zip(active_chunks, vecs):
+                        self._vector_index.index_chunk(chk, vec)
+
             self._uow.commit()
             return pkg
 
@@ -362,12 +426,18 @@ class TransferApplicationService:
         return self._csv_exporter.export_package(package)
 
 
+from offline_rag.application.services.rag_application_service import RAGApplicationService  # noqa: E402
+
 __all__ = [
     "DeduplicationPolicy",
     "DocumentIngestionResult",
     "DocumentIngestionService",
     "HierarchyApplicationService",
+    "IssueApplicationService",
+    "IssueCreationResult",
     "KnowledgeApplicationService",
     "KnowledgeDeduplicationService",
+    "RAGApplicationService",
     "TransferApplicationService",
+    "parse_llm_json_object",
 ]

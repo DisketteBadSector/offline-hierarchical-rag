@@ -59,7 +59,7 @@ def test_load_all_12_prompt_categories_from_yaml_registry() -> None:
         tpl = repo.get_latest_by_task(task_str)
         assert tpl is not None
         assert tpl.task_type == PromptTaskCategory(task_str)
-        assert str(tpl.version) == "1.0.0"
+        assert str(tpl.version) in ("1.0.0", "1.1.0")
         assert tpl.prompt_id.startswith("PRM-")
         assert tpl.last_updated != ""
         assert tpl.system_template != ""

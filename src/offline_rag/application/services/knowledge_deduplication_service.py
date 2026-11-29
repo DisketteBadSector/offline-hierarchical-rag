@@ -1,18 +1,11 @@
-"""Knowledge deduplication application service (Phase 5 - Section 7.7).
-
-Detects exact duplicates (via ``ExactDuplicateDetector`` and normalized Persian text),
-near-duplicates, partial overlaps (via batch embedding cosine similarity), and
-metadata divergence between a candidate KnowledgeItem version and existing
-KnowledgeItems of the same Node.
-"""
-
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Sequence
 
-from offline_rag.application.ports import EmbeddingModelPort, UnitOfWork
+import numpy as np
+
+from offline_rag.application.ports import EmbeddingModelPort, UnitOfWork, VectorIndexPort
 from offline_rag.domain.knowledge.deduplication import (
     DuplicateDetectionResult,
     DuplicateKind,
@@ -20,7 +13,7 @@ from offline_rag.domain.knowledge.deduplication import (
     ExactDuplicateDetector,
 )
 from offline_rag.domain.knowledge.entities import KnowledgeChunk
-from offline_rag.domain.shared.errors import InvalidValueObjectError
+from offline_rag.domain.shared.errors import DomainValidationError, InvalidValueObjectError
 from offline_rag.domain.shared.value_objects import (
     MetadataRecord,
     NodeIdentifier,
@@ -30,8 +23,6 @@ from offline_rag.domain.shared.value_objects import (
 
 @dataclass(frozen=True)
 class DeduplicationPolicy:
-    """Configurable thresholds and bounds for near-duplicate/overlap detection."""
-
     near_duplicate_threshold: float = 0.92
     overlap_threshold: float = 0.80
     max_candidates_per_node: int = 200
@@ -49,17 +40,17 @@ class DeduplicationPolicy:
 
 
 class KnowledgeDeduplicationService:
-    """Detect exact/near duplicates and overlaps against a Node's active KnowledgeChunks."""
-
     def __init__(
         self,
         uow: UnitOfWork,
         embedding_port: EmbeddingModelPort,
         policy: DeduplicationPolicy | None = None,
+        vector_index: VectorIndexPort | None = None,
     ) -> None:
         self._uow = uow
         self._embedding = embedding_port
         self._policy = policy or DeduplicationPolicy()
+        self._vector_index = vector_index
         self._exact_detector = ExactDuplicateDetector(uow.knowledge)
 
     @property
@@ -67,11 +58,32 @@ class KnowledgeDeduplicationService:
         return self._policy
 
     @staticmethod
-    def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
-        dot = sum(x * y for x, y in zip(a, b))
-        na = math.sqrt(sum(x * x for x in a)) or 1.0
-        nb = math.sqrt(sum(y * y for y in b)) or 1.0
-        return max(0.0, min(1.0, dot / (na * nb)))
+    def _cosine_matrix(
+        cand_vecs: Sequence[Sequence[float]], existing_vecs: Sequence[Sequence[float]]
+    ) -> np.ndarray:
+        if not cand_vecs or not existing_vecs:
+            return np.zeros((len(cand_vecs), len(existing_vecs)), dtype=np.float64)
+        expected_dim = len(existing_vecs[0])
+        if expected_dim == 0:
+            raise DomainValidationError("Embedding vector dimension must be > 0.")
+        for v in existing_vecs:
+            if len(v) != expected_dim:
+                raise DomainValidationError(
+                    f"Existing vector dimension mismatch: expected {expected_dim}, got {len(v)}."
+                )
+        for cv in cand_vecs:
+            if len(cv) != expected_dim:
+                raise DomainValidationError(
+                    f"Candidate vector dimension mismatch: expected {expected_dim}, got {len(cv)}."
+                )
+        c_mat = np.asarray(cand_vecs, dtype=np.float64)
+        e_mat = np.asarray(existing_vecs, dtype=np.float64)
+        c_norms = np.linalg.norm(c_mat, axis=1, keepdims=True)
+        e_norms = np.linalg.norm(e_mat, axis=1, keepdims=True)
+        c_norms = np.where(c_norms == 0.0, 1.0, c_norms)
+        e_norms = np.where(e_norms == 0.0, 1.0, e_norms)
+        sims = (c_mat / c_norms) @ (e_mat / e_norms).T
+        return np.clip(sims, 0.0, 1.0)
 
     def detect_for_chunks(
         self,
@@ -80,8 +92,8 @@ class KnowledgeDeduplicationService:
         content_hash: str,
         exclude_item_id: str | None = None,
         candidate_metadata: MetadataRecord | None = None,
+        candidate_vectors: Sequence[Sequence[float]] | None = None,
     ) -> DuplicateDetectionResult:
-        """Run exact + near-duplicate + overlap + metadata divergence detection for a candidate version."""
         if not isinstance(node_id, NodeIdentifier):
             raise InvalidValueObjectError("node_id must be a NodeIdentifier.")
 
@@ -90,7 +102,6 @@ class KnowledgeDeduplicationService:
         )
         candidate_norm_text = " ".join(chk.normalized_text for chk in candidate_chunks)
 
-        # 1) Exact duplicate short-circuit (content_hash or normalized full text)
         exact_result = self._exact_detector.detect(
             content_hash=content_hash,
             exclude_item_id=exclude_item_id,
@@ -101,7 +112,6 @@ class KnowledgeDeduplicationService:
         if exact_result.is_exact_duplicate or not candidate_chunks:
             return exact_result
 
-        # 2) Filter existing active chunks of the same Node (excluding self)
         raw_existing = self._uow.knowledge.list_active_chunks_by_node(node_id)[
             : self._policy.max_candidates_per_node
         ]
@@ -113,24 +123,40 @@ class KnowledgeDeduplicationService:
         if not existing_chunks:
             return exact_result
 
-        # 3) Batch-compute candidate and existing embeddings once
-        candidate_vecs = self._embedding.embed_batch([chk.text for chk in candidate_chunks])
-        existing_vecs = self._embedding.embed_batch([chk.text for chk in existing_chunks])
+        if candidate_vectors is not None:
+            if len(candidate_vectors) != len(candidate_chunks):
+                raise DomainValidationError(
+                    "candidate_vectors length must match candidate_chunks length."
+                )
+            resolved_cand_vecs: Sequence[Sequence[float]] = candidate_vectors
+        else:
+            resolved_cand_vecs = self._embedding.embed_batch(
+                [chk.text for chk in candidate_chunks]
+            )
+
+        cached_vectors: dict[str, tuple[float, ...]] = {}
+        if self._vector_index is not None:
+            for item_id in {chk.source_item_id for chk in existing_chunks}:
+                cached_vectors.update(self._vector_index.get_item_vectors(item_id))
+
+        missing_chunks = [chk for chk in existing_chunks if chk.chunk_id not in cached_vectors]
+        if missing_chunks:
+            computed_vecs = self._embedding.embed_batch([chk.text for chk in missing_chunks])
+            for chk, vec in zip(missing_chunks, computed_vecs):
+                cached_vectors[chk.chunk_id] = vec
+        existing_vecs = [cached_vectors[chk.chunk_id] for chk in existing_chunks]
+
+        sim_matrix = self._cosine_matrix(resolved_cand_vecs, existing_vecs)
+        max_per_existing = sim_matrix.max(axis=0)
         candidate_norm_set = {chk.normalized_text for chk in candidate_chunks}
 
-        # 4) Aggregate chunk-level similarities per existing KnowledgeItem
-        # item_id -> (version_tag, max_similarity, matched_chunk_ids, existing_metadata)
         per_item: dict[str, tuple[str, float, list[str], MetadataRecord]] = {}
-
-        for existing, existing_vec in zip(existing_chunks, existing_vecs):
-            if existing.normalized_text in candidate_norm_set:
-                best_similarity = 1.0
-            else:
-                best_similarity = max(
-                    (self._cosine(cv, existing_vec) for cv in candidate_vecs),
-                    default=0.0,
-                )
-
+        for idx, existing in enumerate(existing_chunks):
+            best_similarity = (
+                1.0
+                if existing.normalized_text in candidate_norm_set
+                else float(max_per_existing[idx])
+            )
             if best_similarity < self._policy.overlap_threshold:
                 continue
 

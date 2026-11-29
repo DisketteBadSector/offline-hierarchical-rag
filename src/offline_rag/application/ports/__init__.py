@@ -23,6 +23,7 @@ from offline_rag.domain.model_prompt import (
 from offline_rag.domain.organization import LayerRepository, NodeRepository
 from offline_rag.domain.rag import RetrievalQuery, RetrievedChunk
 from offline_rag.domain.rfp import RFPRepository
+from offline_rag.domain.shared.value_objects import NodeIdentifier
 from offline_rag.domain.transfer import TransferPackage, TransferPackageRepository
 
 
@@ -107,13 +108,28 @@ class VectorIndexPort(ABC):
 
     @abstractmethod
     def search(
-        self, query: RetrievalQuery, query_vector: Sequence[float]
+        self,
+        query: RetrievalQuery,
+        query_vector: Sequence[float],
+        allowed_node_ids: Sequence[NodeIdentifier] | None = None,
     ) -> Sequence[RetrievedChunk]:
-        """Search indexed chunks respecting query node_id, confidentiality, and top_k."""
+        """Search indexed chunks respecting allowed node_ids, confidentiality, and top_k."""
+
+    def lexical_search(
+        self,
+        query: RetrievalQuery,
+        allowed_node_ids: Sequence[NodeIdentifier] | None = None,
+    ) -> Sequence[RetrievedChunk]:
+        """Search indexed chunks lexically respecting allowed node_ids, confidentiality, and top_k."""
+        return ()
 
     @abstractmethod
     def remove_item_chunks(self, source_item_id: str) -> None:
         """Remove all indexed chunks belonging to a KnowledgeItem."""
+
+    def get_item_vectors(self, source_item_id: str) -> dict[str, tuple[float, ...]]:
+        """Return cached embedding vectors keyed by chunk_id for ``source_item_id`` if available."""
+        return {}
 
 
 class DocumentStoragePort(ABC):

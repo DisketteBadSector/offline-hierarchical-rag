@@ -35,6 +35,7 @@ from offline_rag.domain.shared.value_objects import (
     VersionTag,
 )
 from offline_rag.infrastructure.persistence.in_memory import InMemoryUnitOfWork
+from offline_rag.infrastructure.persistence.sqlite import SqliteUnitOfWork
 
 
 def load_yaml_dict(path: Path) -> dict[str, Any]:
@@ -352,11 +353,9 @@ class FixtureConfigLoader:
         return YamlPromptTemplateRepository(prompts_path=prompts_path)
 
     @staticmethod
-    def bootstrap_in_memory_uow(
-        fixtures_dir: Path, prompts_dir: Path | None = None
-    ) -> InMemoryUnitOfWork:
-        """Load layers.yaml, nodes.yaml, models.yaml, and data/prompts/*.yaml into an InMemoryUnitOfWork."""
-        uow = InMemoryUnitOfWork()
+    def _seed_uow(
+        uow: Any, fixtures_dir: Path, prompts_dir: Path | None = None
+    ) -> None:
         layers, nodes, rules = FixtureConfigLoader.load_hierarchy(
             nodes_yaml_path=fixtures_dir / "nodes.yaml",
             layers_yaml_path=fixtures_dir / "layers.yaml",
@@ -378,13 +377,30 @@ class FixtureConfigLoader:
                 uow.layers.save_transfer_rule(r)
             for lyr in layers:
                 uow.layers.save_layer(lyr)
-            for nd in nodes:
+            for nd in sorted(nodes, key=lambda n: n.layer_index.value):
                 uow.nodes.save(nd)
             for m in models:
                 uow.models.save(m)
             for pt in prompt_templates:
                 uow.prompts.save(pt)
             uow.commit()
+
+    @staticmethod
+    def bootstrap_in_memory_uow(
+        fixtures_dir: Path, prompts_dir: Path | None = None
+    ) -> InMemoryUnitOfWork:
+        """Load layers.yaml, nodes.yaml, models.yaml, and data/prompts/*.yaml into an InMemoryUnitOfWork."""
+        uow = InMemoryUnitOfWork()
+        FixtureConfigLoader._seed_uow(uow, fixtures_dir, prompts_dir)
+        return uow
+
+    @staticmethod
+    def bootstrap_sqlite_uow(
+        db_path: Path | str, fixtures_dir: Path, prompts_dir: Path | None = None
+    ) -> SqliteUnitOfWork:
+        """Load layers.yaml, nodes.yaml, models.yaml, and data/prompts/*.yaml into a SqliteUnitOfWork."""
+        uow = SqliteUnitOfWork(db_path)
+        FixtureConfigLoader._seed_uow(uow, fixtures_dir, prompts_dir)
         return uow
 
 

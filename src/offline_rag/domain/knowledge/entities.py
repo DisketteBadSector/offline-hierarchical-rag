@@ -6,7 +6,10 @@ import hashlib
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
-from typing import Iterable, Sequence
+from typing import TYPE_CHECKING, Iterable, Sequence
+
+if TYPE_CHECKING:
+    from offline_rag.domain.knowledge.chunking import ChunkingPolicy
 
 from offline_rag.domain.shared.base import AggregateRoot, DomainEvent, Entity, utc_now
 from offline_rag.domain.shared.errors import (
@@ -641,3 +644,71 @@ class KnowledgeItem(AggregateRoot):
             raise DomainValidationError("LVM extracted_notes cannot be empty.")
         self._lvm_extracted_notes = extracted_notes.strip()
         self._requires_lvm_interpretation = True
+
+    @classmethod
+    def from_generated_answer(
+        cls,
+        item_id: str,
+        title: str,
+        answer_text: str,
+        owner_node_id: NodeIdentifier,
+        domain: str,
+        source_citations: Iterable[str] = (),
+        confidentiality: str = "internal",
+        author_or_owner: str = "rag-core",
+        related_issue_id: str | None = None,
+        document_type: str = "derived_answer",
+        tags: Iterable[str] = ("derived", "rag-answer"),
+        chunking_policy: ChunkingPolicy | None = None,
+    ) -> KnowledgeItem:
+        if not isinstance(answer_text, str) or not answer_text.strip():
+            raise DomainValidationError("answer_text cannot be empty.")
+        from offline_rag.domain.knowledge.chunking import (
+            ChunkingPolicy as _ChunkingPolicy,
+            ExtractedBlock,
+            ExtractedDocumentContent,
+            KnowledgeChunker,
+        )
+
+        cleaned = answer_text.strip()
+        v1 = VersionTag.initial()
+        citations = tuple(c.strip() for c in source_citations if isinstance(c, str) and c.strip())
+        body = f"{cleaned}\n\nمنابع: {', '.join(citations)}" if citations else cleaned
+        content_hash = hashlib.sha256(normalize_persian_text(body).encode("utf-8")).hexdigest()
+        meta = MetadataRecord(
+            domain=domain,
+            node_id=owner_node_id,
+            document_type=document_type,
+            confidentiality=confidentiality,
+            initial_version_tag=v1,
+            active_version_tag=v1,
+            author_or_owner=author_or_owner,
+            related_issue_id=related_issue_id,
+            tags=tuple(tags),
+        )
+        policy = chunking_policy or _ChunkingPolicy(max_chunk_chars=800, chunk_overlap_chars=80)
+        extracted = ExtractedDocumentContent(
+            document_id=item_id.strip(),
+            file_format=DocumentFormat.STRUCTURED_MODEL,
+            blocks=(ExtractedBlock(text=body),),
+            raw_content_hash=content_hash,
+        )
+        chunks = KnowledgeChunker(policy).chunk_document(
+            extracted=extracted,
+            version_tag=v1,
+            inherited_metadata=meta,
+        )
+        return cls(
+            item_id=item_id.strip(),
+            title=title,
+            scope=KnowledgeScope(
+                owner_node_id=owner_node_id,
+                confidentiality=confidentiality,
+                usage_domain=domain,
+            ),
+            metadata=meta,
+            initial_content_hash=content_hash,
+            document_format=DocumentFormat.STRUCTURED_MODEL,
+            initial_chunks=chunks,
+            initial_change_reason="Derived from validated RAG/Issue response",
+        )

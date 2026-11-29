@@ -4,9 +4,33 @@
 promptId: "PRM-ISSUE-DEC"
 taskType: "issue_decomposition"
 targetModelId: "diba-base"
-activeVersion: "1.0.0"
+activeVersion: "1.1.0"
 
 versions:
+  - version: "1.1.0"
+    lastUpdated: "2026-11-29"
+    systemTemplate: |
+      تو معمار تحلیل مسئله در هسته RAG آفلاین هستی. مسئله کلان را به زیرمسائل مستقل، بدون حلقه وابستگی و قابل اقدام تجزیه کن. هر عنصر درون آرایه sub_issues باید یک شیء JSON دارای کلیدهای title، description، relative_order و dependencies باشد.
+    userTemplate: |
+      گره مالک: {{node_id}}
+      عنوان و شرح مسئله والد:
+      {{issue_description}}
+      دانش مرتبط موجود:
+      {{related_knowledge}}
+    requiredVariables:
+      - "node_id"
+      - "issue_description"
+      - "related_knowledge"
+    expectedOutputFormat:
+      format: "json"
+      requiredKeys:
+        - "parent_issue_summary"
+        - "sub_issues"
+        - "relative_order_rationale"
+    citationPolicy: "optional"
+    judgeRubricId: "RUBRIC-ISSUE-DECOMP-20"
+    changeNote: "تثبیت کلیدهای ساخت‌یافته اشیای درون sub_issues (title, description, relative_order, dependencies)"
+
   - version: "1.0.0"
     lastUpdated: "2026-10-29"
     systemTemplate: |

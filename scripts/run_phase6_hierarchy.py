@@ -344,6 +344,13 @@ def write_rules_csv(path: Path, evidence: list[dict[str, Any]]) -> None:
             )
 
 
+def _unlink_sqlite_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(f"{db_path}{suffix}")
+        if candidate.exists():
+            candidate.unlink()
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -351,75 +358,87 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Phase 6 organizational hierarchy runner.")
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--db", type=Path, default=None, help="SQLite database path (default: <out>/offline_rag.db).")
+    parser.add_argument("--in-memory", action="store_true", help="Use in-memory persistence instead of SQLite.")
     args = parser.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
     started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
 
-    uow = FixtureConfigLoader.bootstrap_in_memory_uow(args.fixtures)
-    svc = HierarchyApplicationService(uow)
-    layers = tuple(uow.layers.list_layers())
-    initial_nodes = tuple(uow.nodes.list_all())
+    db_path = args.db or (args.out / "offline_rag.db")
+    if args.in_memory:
+        uow: Any = FixtureConfigLoader.bootstrap_in_memory_uow(args.fixtures)
+    else:
+        _unlink_sqlite_files(db_path)
+        uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, args.fixtures)
+    try:
+        svc = HierarchyApplicationService(uow)
+        layers = tuple(uow.layers.list_layers())
+        initial_nodes = tuple(uow.nodes.list_all())
 
-    # Step 1 & 2: Inspect layers and nodes
-    layer_rows, node_rows = inspect_layers_and_nodes(svc, layers)
-    _print_header(f"[1] LAYER REGISTRY — {len(layer_rows)} layers / {len(node_rows)} initial nodes")
-    for lrow in layer_rows:
-        print(
-            f"  ✓ Layer {lrow['layer_index']} ({lrow['name']}) | "
-            f"required={lrow['required']} | members={lrow['member_ids']}"
+        layer_rows, node_rows = inspect_layers_and_nodes(svc, layers)
+        _print_header(
+            f"[1] LAYER REGISTRY — {len(layer_rows)} layers / {len(node_rows)} initial nodes"
         )
+        for lrow in layer_rows:
+            print(
+                f"  ✓ Layer {lrow['layer_index']} ({lrow['name']}) | "
+                f"required={lrow['required']} | members={lrow['member_ids']}"
+            )
 
-    _print_header("[2] NODE PATHS & EFFECTIVE TRANSFER RULES")
-    for nrow in node_rows:
-        print(
-            f"  ✓ {nrow['node_id']:<6} path={nrow['ancestry_path']:<23} "
-            f"boundary={nrow['boundary_type']:<16} "
-            f"substructure={str(nrow['tracks_internal_substructure']):<5} "
-            f"detail={nrow['effective_detail_level'] or 'N/A'}"
-        )
+        _print_header("[2] NODE PATHS & EFFECTIVE TRANSFER RULES")
+        for nrow in node_rows:
+            print(
+                f"  ✓ {nrow['node_id']:<6} path={nrow['ancestry_path']:<23} "
+                f"boundary={nrow['boundary_type']:<16} "
+                f"substructure={str(nrow['tracks_internal_substructure']):<5} "
+                f"detail={nrow['effective_detail_level'] or 'N/A'}"
+            )
 
-    # Step 3: Workflow simulations
-    simulations = run_workflow_simulations(svc)
-    _print_header("[3] PHASE 6 WORKFLOW SIMULATIONS")
-    for sim in simulations:
-        mark = "✓" if sim["passed"] else "✗"
-        print(f"  {mark} {sim['action']:<48} node={sim['node_id']}")
+        simulations = run_workflow_simulations(svc)
+        _print_header("[3] PHASE 6 WORKFLOW SIMULATIONS")
+        for sim in simulations:
+            mark = "✓" if sim["passed"] else "✗"
+            print(f"  {mark} {sim['action']:<48} node={sim['node_id']}")
 
-    # Step 4: R-01..R-08 enforcement evidence
-    evidence = prove_r01_to_r08_enforcement(svc, layers, initial_nodes)
-    _print_header("[4] HIERARCHY INVARIANT EVIDENCE (R-01 .. R-08)")
-    for row in evidence:
-        mark = "✓" if row["passed"] else "✗"
-        print(f"  {mark} {row['rule_id']} — {row['actual'][:68]}")
+        evidence = prove_r01_to_r08_enforcement(svc, layers, initial_nodes)
+        _print_header("[4] HIERARCHY INVARIANT EVIDENCE (R-01 .. R-08)")
+        for row in evidence:
+            mark = "✓" if row["passed"] else "✗"
+            print(f"  {mark} {row['rule_id']} — {row['actual'][:68]}")
 
-    # Step 5: Write artifacts
-    json_path = args.out / "phase6-report.json"
-    nodes_csv = args.out / "phase6-nodes-ledger.csv"
-    rules_csv = args.out / "phase6-rules-evidence.csv"
+        json_path = args.out / "phase6-report.json"
+        nodes_csv = args.out / "phase6-nodes-ledger.csv"
+        rules_csv = args.out / "phase6-rules-evidence.csv"
 
-    summary = {
-        "started_at": started_at,
-        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "fixtures_dir": str(args.fixtures),
-        "layers": layer_rows,
-        "nodes": node_rows,
-        "workflow_simulations": simulations,
-        "invariant_evidence": evidence,
-        "all_passed": all(s["passed"] for s in simulations) and all(e["passed"] for e in evidence),
-    }
-    json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_nodes_csv(nodes_csv, node_rows)
-    write_rules_csv(rules_csv, evidence)
+        summary = {
+            "started_at": started_at,
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "fixtures_dir": str(args.fixtures),
+            "layers": layer_rows,
+            "nodes": node_rows,
+            "workflow_simulations": simulations,
+            "invariant_evidence": evidence,
+            "all_passed": all(s["passed"] for s in simulations)
+            and all(e["passed"] for e in evidence),
+        }
+        json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_nodes_csv(nodes_csv, node_rows)
+        write_rules_csv(rules_csv, evidence)
 
-    _print_header("[5] ARTIFACTS")
-    print(f"  JSON summary   : {json_path}")
-    print(f"  Nodes ledger   : {nodes_csv}")
-    print(f"  Rules evidence : {rules_csv}")
-    print("=" * 78)
+        _print_header("[5] ARTIFACTS")
+        print(f"  JSON summary   : {json_path}")
+        print(f"  Nodes ledger   : {nodes_csv}")
+        print(f"  Rules evidence : {rules_csv}")
+        if not args.in_memory:
+            print(f"  SQLite DB      : {db_path}")
+        print("=" * 78)
 
-    assert summary["all_passed"], "One or more Phase 6 checks failed!"
-    return 0
+        assert summary["all_passed"], "One or more Phase 6 checks failed!"
+        return 0
+    finally:
+        if hasattr(uow, "close"):
+            uow.close()
 
 
 if __name__ == "__main__":

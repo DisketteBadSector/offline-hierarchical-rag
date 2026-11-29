@@ -1,5 +1,6 @@
 """Persistence adapters for the Infrastructure Layer."""
 
+from offline_rag.infrastructure.persistence.filesystem import LocalFilesystemDocumentStorage
 from offline_rag.infrastructure.persistence.in_memory import (
     DeterministicMockEmbeddingAdapter,
     DeterministicMockLLMAdapter,
@@ -19,6 +20,10 @@ from offline_rag.infrastructure.persistence.in_memory import (
     InMemoryTransferPackageRepository,
     InMemoryUnitOfWork,
     InMemoryVectorIndex,
+)
+from offline_rag.infrastructure.persistence.sqlite import (
+    SqliteUnitOfWork,
+    SqliteVectorIndex,
 )
 
 __all__ = [
@@ -40,4 +45,7 @@ __all__ = [
     "InMemoryTransferPackageRepository",
     "InMemoryUnitOfWork",
     "InMemoryVectorIndex",
+    "LocalFilesystemDocumentStorage",
+    "SqliteUnitOfWork",
+    "SqliteVectorIndex",
 ]

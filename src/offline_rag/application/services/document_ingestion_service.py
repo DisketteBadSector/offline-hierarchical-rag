@@ -186,20 +186,25 @@ class DocumentIngestionService:
             )
             lvm_used = True
 
-        # 4. Chunk extracted content preserving SourceReference and inherited MetadataRecord
         chunks = self._chunker.chunk_document(
             extracted=extracted,
             version_tag=v1_tag,
             inherited_metadata=metadata,
         )
 
-        # 5. Optional Phase-5 duplicate/overlap detection
+        need_dedup = deduplication_policy != "allow" and self._deduplication_service is not None
+        need_index = self._vector_index is not None and self._embedding_port is not None
+        precomputed_vecs: tuple[tuple[float, ...], ...] | None = None
+        if chunks and self._embedding_port is not None and (need_dedup or need_index):
+            precomputed_vecs = self._embedding_port.embed_batch([chk.text for chk in chunks])
+
         dedup_result: DuplicateDetectionResult | None = None
-        if deduplication_policy != "allow" and self._deduplication_service is not None:
+        if need_dedup and self._deduplication_service is not None:
             dedup_result = self._deduplication_service.detect_for_chunks(
                 node_id=owner_node_id,
                 candidate_chunks=chunks,
                 content_hash=extracted.raw_content_hash or "hash-v1",
+                candidate_vectors=precomputed_vecs,
             )
             if deduplication_policy == "reject" and dedup_result.has_any_duplicate:
                 raise InvariantViolationError(
@@ -209,7 +214,6 @@ class DocumentIngestionService:
                     f"overlap={[m.existing_item_id for m in dedup_result.overlap_matches]}"
                 )
 
-        # 6. Create KnowledgeItem and initial KnowledgeVersion (v1)
         scope = KnowledgeScope(
             owner_node_id=owner_node_id,
             confidentiality=metadata.confidentiality,
@@ -230,7 +234,6 @@ class DocumentIngestionService:
         if lvm_used and extracted.lvm_annotations:
             item.attach_lvm_interpretation("\n".join(extracted.lvm_annotations))
 
-        # 7. Persist in KnowledgeRepository (and optional DocumentStorage + VectorIndex)
         storage_uri: str | None = None
         with self._uow:
             if self._document_storage is not None:
@@ -242,9 +245,13 @@ class DocumentIngestionService:
             self._uow.knowledge.save(item)
 
             if self._vector_index is not None and self._embedding_port is not None:
+                vecs = (
+                    precomputed_vecs
+                    if precomputed_vecs is not None
+                    else (self._embedding_port.embed_batch([chk.text for chk in chunks]) if chunks else ())
+                )
                 self._vector_index.remove_item_chunks(item.item_id)
-                for chk in chunks:
-                    vec = self._embedding_port.embed_text(chk.text)
+                for chk, vec in zip(chunks, vecs):
                     self._vector_index.index_chunk(chk, vec)
 
             self._uow.commit()

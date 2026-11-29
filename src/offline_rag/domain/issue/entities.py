@@ -1,10 +1,10 @@
-"""Issue Management Bounded Context: Issue, SubIssue, Status Lifecycle, and Progress Calculation."""
-
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable, Sequence
+from types import MappingProxyType
+from typing import Iterable, Mapping, Sequence
 
 from offline_rag.domain.shared.base import AggregateRoot, DomainEvent, Entity
 from offline_rag.domain.shared.errors import DomainValidationError, InvariantViolationError
@@ -17,8 +17,6 @@ from offline_rag.domain.shared.value_objects import (
 
 
 class IssueStatus(str, Enum):
-    """Issue lifecycle statuses from Section 14.1 of the proposal."""
-
     NEW = "new"
     ANALYZING = "analyzing"
     KNOWLEDGE_IDENTIFIED = "knowledge_identified"
@@ -31,18 +29,120 @@ class IssueStatus(str, Enum):
     ARCHIVED = "archived"
 
 
+ALLOWED_ISSUE_TRANSITIONS: Mapping[IssueStatus, frozenset[IssueStatus]] = MappingProxyType(
+    {
+        IssueStatus.NEW: frozenset(
+            {
+                IssueStatus.ANALYZING,
+                IssueStatus.KNOWLEDGE_IDENTIFIED,
+                IssueStatus.EXECUTOR_IDENTIFIED,
+                IssueStatus.SOLUTION_PROPOSED,
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.AWAITING_DECISION,
+                IssueStatus.RESOLVED,
+                IssueStatus.UNRESOLVED,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.ANALYZING: frozenset(
+            {
+                IssueStatus.KNOWLEDGE_IDENTIFIED,
+                IssueStatus.EXECUTOR_IDENTIFIED,
+                IssueStatus.SOLUTION_PROPOSED,
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.AWAITING_DECISION,
+                IssueStatus.RESOLVED,
+                IssueStatus.UNRESOLVED,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.KNOWLEDGE_IDENTIFIED: frozenset(
+            {
+                IssueStatus.ANALYZING,
+                IssueStatus.EXECUTOR_IDENTIFIED,
+                IssueStatus.SOLUTION_PROPOSED,
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.AWAITING_DECISION,
+                IssueStatus.RESOLVED,
+                IssueStatus.UNRESOLVED,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.EXECUTOR_IDENTIFIED: frozenset(
+            {
+                IssueStatus.ANALYZING,
+                IssueStatus.KNOWLEDGE_IDENTIFIED,
+                IssueStatus.SOLUTION_PROPOSED,
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.AWAITING_DECISION,
+                IssueStatus.RESOLVED,
+                IssueStatus.UNRESOLVED,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.SOLUTION_PROPOSED: frozenset(
+            {
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.AWAITING_DECISION,
+                IssueStatus.RESOLVED,
+                IssueStatus.UNRESOLVED,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.IN_PROGRESS: frozenset(
+            {
+                IssueStatus.SOLUTION_PROPOSED,
+                IssueStatus.AWAITING_DECISION,
+                IssueStatus.RESOLVED,
+                IssueStatus.UNRESOLVED,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.AWAITING_DECISION: frozenset(
+            {
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.SOLUTION_PROPOSED,
+                IssueStatus.RESOLVED,
+                IssueStatus.UNRESOLVED,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.RESOLVED: frozenset(
+            {
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.UNRESOLVED: frozenset(
+            {
+                IssueStatus.ANALYZING,
+                IssueStatus.KNOWLEDGE_IDENTIFIED,
+                IssueStatus.EXECUTOR_IDENTIFIED,
+                IssueStatus.SOLUTION_PROPOSED,
+                IssueStatus.IN_PROGRESS,
+                IssueStatus.ARCHIVED,
+            }
+        ),
+        IssueStatus.ARCHIVED: frozenset(),
+    }
+)
+
+
 @dataclass(frozen=True)
 class IssueDecomposedEvent(DomainEvent):
-    """Emitted when a SubIssue is added to a parent Issue."""
-
     issue_id: str
     sub_issue_id: str
     relative_order: int
 
 
-class SubIssue(Entity):
-    """Derived SubIssue entity with independent status, progress, and relative order (Section 12.2)."""
+@dataclass(frozen=True)
+class IssueStatusTransitionedEvent(DomainEvent):
+    issue_id: str
+    previous_status: IssueStatus
+    new_status: IssueStatus
 
+
+class SubIssue(Entity):
     def __init__(
         self,
         sub_issue_id: str,
@@ -53,6 +153,10 @@ class SubIssue(Entity):
         status: IssueStatus | str = IssueStatus.NEW,
         progress: ProgressPercentage | None = None,
         dependency_sub_issue_ids: Iterable[str] = (),
+        metadata: MetadataRecord | None = None,
+        linked_knowledge_ids: Iterable[str] = (),
+        candidate_executor_ids: Iterable[str] = (),
+        proposed_solution: str | None = None,
     ) -> None:
         if not isinstance(sub_issue_id, str) or not sub_issue_id.strip():
             raise DomainValidationError("SubIssue.sub_issue_id cannot be empty.")
@@ -66,17 +170,35 @@ class SubIssue(Entity):
             raise DomainValidationError("SubIssue.description cannot be empty.")
         if isinstance(relative_order, bool) or not isinstance(relative_order, int) or relative_order < 1:
             raise DomainValidationError("SubIssue.relative_order must be an integer >= 1.")
+        if metadata is not None and not isinstance(metadata, MetadataRecord):
+            raise DomainValidationError("SubIssue.metadata must be a MetadataRecord or None.")
 
         try:
             st = status if isinstance(status, IssueStatus) else IssueStatus(str(status))
         except ValueError as exc:
             raise DomainValidationError(f"Invalid IssueStatus: {status}") from exc
 
-        prog = progress if progress is not None else (
-            ProgressPercentage(100.0) if st == IssueStatus.RESOLVED else ProgressPercentage(0.0)
+        prog = (
+            progress
+            if progress is not None
+            else (
+                ProgressPercentage(100.0)
+                if st == IssueStatus.RESOLVED
+                else ProgressPercentage(0.0)
+            )
         )
         if not isinstance(prog, ProgressPercentage):
             raise DomainValidationError("SubIssue.progress must be a ProgressPercentage.")
+
+        deps = tuple(
+            dict.fromkeys(
+                d.strip() for d in dependency_sub_issue_ids if isinstance(d, str) and d.strip()
+            )
+        )
+        if sub_issue_id.strip() in deps:
+            raise InvariantViolationError(
+                f"Cycle detected: SubIssue '{sub_issue_id.strip()}' cannot depend on itself."
+            )
 
         super().__init__(sub_issue_id.strip())
         self._sub_issue_id = sub_issue_id.strip()
@@ -86,8 +208,22 @@ class SubIssue(Entity):
         self._relative_order = relative_order
         self._status = st
         self._progress = prog
-        self._dependency_sub_issue_ids = tuple(
-            d.strip() for d in dependency_sub_issue_ids if isinstance(d, str) and d.strip()
+        self._dependency_sub_issue_ids = deps
+        self._metadata = metadata
+        self._linked_knowledge_ids = tuple(
+            dict.fromkeys(
+                k.strip() for k in linked_knowledge_ids if isinstance(k, str) and k.strip()
+            )
+        )
+        self._candidate_executor_ids = tuple(
+            dict.fromkeys(
+                e.strip() for e in candidate_executor_ids if isinstance(e, str) and e.strip()
+            )
+        )
+        self._proposed_solution = (
+            proposed_solution.strip()
+            if isinstance(proposed_solution, str) and proposed_solution.strip()
+            else None
         )
 
     @property
@@ -122,6 +258,22 @@ class SubIssue(Entity):
     def dependency_sub_issue_ids(self) -> tuple[str, ...]:
         return self._dependency_sub_issue_ids
 
+    @property
+    def metadata(self) -> MetadataRecord | None:
+        return self._metadata
+
+    @property
+    def linked_knowledge_ids(self) -> tuple[str, ...]:
+        return self._linked_knowledge_ids
+
+    @property
+    def candidate_executor_ids(self) -> tuple[str, ...]:
+        return self._candidate_executor_ids
+
+    @property
+    def proposed_solution(self) -> str | None:
+        return self._proposed_solution
+
     def update_status_and_progress(
         self,
         progress: ProgressPercentage,
@@ -137,8 +289,6 @@ class SubIssue(Entity):
 
 
 class Issue(AggregateRoot):
-    """Aggregate Root representing an organizational Issue or research gap (Section 12 & 14)."""
-
     def __init__(
         self,
         issue_id: str,
@@ -186,7 +336,9 @@ class Issue(AggregateRoot):
         self._proposed_solution: str | None = None
 
         for sub in sub_issues:
-            self.add_sub_issue(sub)
+            self._append_sub_issue_unchecked(sub)
+        if self._sub_issues:
+            self.validate_sub_issue_dag()
 
     @property
     def issue_id(self) -> str:
@@ -228,8 +380,7 @@ class Issue(AggregateRoot):
     def proposed_solution(self) -> str | None:
         return self._proposed_solution
 
-    def add_sub_issue(self, sub_issue: SubIssue) -> None:
-        """Register a SubIssue under this Issue while enforcing uniqueness and parent linkage."""
+    def _append_sub_issue_unchecked(self, sub_issue: SubIssue) -> None:
         if not isinstance(sub_issue, SubIssue):
             raise DomainValidationError("sub_issue must be a SubIssue instance.")
         if sub_issue.parent_issue_id != self._issue_id:
@@ -254,6 +405,137 @@ class Issue(AggregateRoot):
             )
         )
 
+    def add_sub_issue(self, sub_issue: SubIssue) -> None:
+        self._append_sub_issue_unchecked(sub_issue)
+        try:
+            self.validate_sub_issue_dag()
+        except BaseException:
+            self._sub_issues.pop()
+            if self._domain_events:
+                self._domain_events.pop()
+            raise
+
+    def validate_sub_issue_dag(self) -> tuple[SubIssue, ...]:
+        by_id = {s.sub_issue_id: s for s in self._sub_issues}
+        in_degree: dict[str, int] = {sid: 0 for sid in by_id}
+        dependents: dict[str, list[str]] = {sid: [] for sid in by_id}
+
+        for s in self._sub_issues:
+            for dep_id in s.dependency_sub_issue_ids:
+                if dep_id not in by_id:
+                    raise InvariantViolationError(
+                        f"Unknown dangling dependency '{dep_id}' referenced by SubIssue '{s.sub_issue_id}'."
+                    )
+                in_degree[s.sub_issue_id] += 1
+                dependents[dep_id].append(s.sub_issue_id)
+
+        ready = deque(
+            sorted(
+                (sid for sid, deg in in_degree.items() if deg == 0),
+                key=lambda sid: by_id[sid].relative_order,
+            )
+        )
+        ordered: list[SubIssue] = []
+        while ready:
+            curr_id = ready.popleft()
+            ordered.append(by_id[curr_id])
+            newly_ready: list[str] = []
+            for nxt_id in dependents[curr_id]:
+                in_degree[nxt_id] -= 1
+                if in_degree[nxt_id] == 0:
+                    newly_ready.append(nxt_id)
+            for nxt_id in sorted(newly_ready, key=lambda sid: by_id[sid].relative_order):
+                ready.append(nxt_id)
+
+        if len(ordered) != len(self._sub_issues):
+            raise InvariantViolationError(
+                f"Cycle detected in SubIssue dependency graph of Issue '{self._issue_id}'."
+            )
+        return tuple(ordered)
+
+    def execution_waves(self) -> tuple[tuple[SubIssue, ...], ...]:
+        self.validate_sub_issue_dag()
+        if not self._sub_issues:
+            return ()
+        by_id = {s.sub_issue_id: s for s in self._sub_issues}
+        in_degree: dict[str, int] = {
+            s.sub_issue_id: len(s.dependency_sub_issue_ids) for s in self._sub_issues
+        }
+        dependents: dict[str, list[str]] = {sid: [] for sid in by_id}
+        for s in self._sub_issues:
+            for dep_id in s.dependency_sub_issue_ids:
+                dependents[dep_id].append(s.sub_issue_id)
+
+        current_layer = sorted(
+            (sid for sid, deg in in_degree.items() if deg == 0),
+            key=lambda sid: by_id[sid].relative_order,
+        )
+        waves: list[tuple[SubIssue, ...]] = []
+        while current_layer:
+            waves.append(tuple(by_id[sid] for sid in current_layer))
+            next_layer: list[str] = []
+            for sid in current_layer:
+                for dep_target in dependents[sid]:
+                    in_degree[dep_target] -= 1
+                    if in_degree[dep_target] == 0:
+                        next_layer.append(dep_target)
+            current_layer = sorted(next_layer, key=lambda sid: by_id[sid].relative_order)
+        return tuple(waves)
+
+    def transition_to(self, new_status: IssueStatus | str) -> None:
+        try:
+            target = (
+                new_status if isinstance(new_status, IssueStatus) else IssueStatus(str(new_status))
+            )
+        except ValueError as exc:
+            raise DomainValidationError(f"Invalid IssueStatus: {new_status}") from exc
+
+        if target == self._status:
+            return
+        allowed = ALLOWED_ISSUE_TRANSITIONS[self._status]
+        if target not in allowed:
+            raise InvariantViolationError(
+                f"Illegal IssueStatus transition from '{self._status.value}' to '{target.value}'."
+            )
+        if target == IssueStatus.RESOLVED:
+            incomplete = [
+                s.sub_issue_id
+                for s in self._sub_issues
+                if s.status not in (IssueStatus.RESOLVED, IssueStatus.ARCHIVED)
+            ]
+            if incomplete:
+                raise InvariantViolationError(
+                    f"Cannot resolve Issue '{self._issue_id}' while SubIssues remain open: {incomplete}"
+                )
+            self._progress = ProgressPercentage(100.0)
+
+        prev = self._status
+        self._status = target
+        self.record_event(
+            IssueStatusTransitionedEvent(
+                issue_id=self._issue_id,
+                previous_status=prev,
+                new_status=target,
+            )
+        )
+
+    def reopen(self, target_status: IssueStatus = IssueStatus.ANALYZING) -> None:
+        if self._status != IssueStatus.ARCHIVED:
+            raise InvariantViolationError(
+                f"Only ARCHIVED issues can be reopened; current status is '{self._status.value}'."
+            )
+        if target_status == IssueStatus.ARCHIVED:
+            raise DomainValidationError("reopen target_status cannot be ARCHIVED.")
+        prev = self._status
+        self._status = target_status
+        self.record_event(
+            IssueStatusTransitionedEvent(
+                issue_id=self._issue_id,
+                previous_status=prev,
+                new_status=target_status,
+            )
+        )
+
     def propose_solution(self, solution_text: str) -> None:
         if not isinstance(solution_text, str) or not solution_text.strip():
             raise DomainValidationError("solution_text cannot be empty.")
@@ -264,31 +546,26 @@ class Issue(AggregateRoot):
             IssueStatus.KNOWLEDGE_IDENTIFIED,
             IssueStatus.EXECUTOR_IDENTIFIED,
         ):
-            self._status = IssueStatus.SOLUTION_PROPOSED
+            self.transition_to(IssueStatus.SOLUTION_PROPOSED)
 
     def recalculate_progress(
         self,
         has_supporting_knowledge: bool = False,
         has_executor_mapping: bool = False,
     ) -> ProgressPercentage:
-        """Deterministically compute Issue progress based on Section 14.1 rules."""
         if self._status == IssueStatus.RESOLVED:
             self._progress = ProgressPercentage(100.0)
             return self._progress
 
         score = 0.0
-        # 1. Sub-issue definition & average completion (up to 50%)
         if self._sub_issues:
             score += 15.0
             avg_sub = sum(s.progress.value for s in self._sub_issues) / len(self._sub_issues)
             score += 0.35 * avg_sub
-        # 2. Supporting knowledge identified (20%)
         if has_supporting_knowledge or self._status == IssueStatus.KNOWLEDGE_IDENTIFIED:
             score += 20.0
-        # 3. Executor mapped (15%)
         if has_executor_mapping or self._status == IssueStatus.EXECUTOR_IDENTIFIED:
             score += 15.0
-        # 4. Proposed solution available (15%)
         if self._proposed_solution is not None or self._status == IssueStatus.SOLUTION_PROPOSED:
             score += 15.0
 

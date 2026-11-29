@@ -62,7 +62,9 @@ from offline_rag.infrastructure import (
     FixtureConfigLoader,
     InMemoryDocumentStorage,
     InMemoryVectorIndex,
+    LocalFilesystemDocumentStorage,
     MockLvmLayoutAdapter,
+    SqliteVectorIndex,
 )
 
 DEFAULT_SAMPLES = REPO_ROOT / "data" / "sample-documents"
@@ -202,21 +204,44 @@ def _mutate_text(text: str) -> str:
 # Pipeline steps
 # ---------------------------------------------------------------------------
 
-def bootstrap(fixtures_dir: Path) -> tuple[Any, InMemoryDocumentStorage, InMemoryVectorIndex]:
-    uow = FixtureConfigLoader.bootstrap_in_memory_uow(fixtures_dir)
-    storage = InMemoryDocumentStorage()
-    vector_index = InMemoryVectorIndex()
+def _unlink_sqlite_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(f"{db_path}{suffix}")
+        if candidate.exists():
+            candidate.unlink()
+
+
+def bootstrap(
+    fixtures_dir: Path,
+    *,
+    db_path: Path | None = None,
+    storage_dir: Path | None = None,
+    in_memory: bool = False,
+) -> tuple[Any, Any, Any]:
+    if in_memory:
+        uow = FixtureConfigLoader.bootstrap_in_memory_uow(fixtures_dir)
+        storage: Any = InMemoryDocumentStorage()
+        vector_index: Any = InMemoryVectorIndex()
+        return uow, storage, vector_index
+
+    resolved_db = db_path or (DEFAULT_OUT / "offline_rag.db")
+    _unlink_sqlite_files(resolved_db)
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(resolved_db, fixtures_dir)
+    storage = LocalFilesystemDocumentStorage(storage_dir or (DEFAULT_OUT / "vault"))
+    vector_index = getattr(uow, "vector_index", None) or SqliteVectorIndex(uow.connection)
     return uow, storage, vector_index
 
 
 def build_services(
     uow: Any,
-    storage: InMemoryDocumentStorage,
-    vector_index: InMemoryVectorIndex,
+    storage: Any,
+    vector_index: Any,
     dedup_policy: DeduplicationPolicy,
 ) -> tuple[DocumentIngestionService, KnowledgeDeduplicationService, KnowledgeApplicationService]:
     embedding = DeterministicMockEmbeddingAdapter(dimension=64)
-    dedup_service = KnowledgeDeduplicationService(uow, embedding, policy=dedup_policy)
+    dedup_service = KnowledgeDeduplicationService(
+        uow, embedding, policy=dedup_policy, vector_index=vector_index
+    )
     ingestion_service = DocumentIngestionService(
         uow=uow,
         chunker=KnowledgeChunker(ChunkingPolicy(max_chunk_chars=600, chunk_overlap_chars=60)),
@@ -645,6 +670,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--samples", type=Path, default=DEFAULT_SAMPLES)
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--db", type=Path, default=None, help="SQLite database path (default: <out>/offline_rag.db).")
+    parser.add_argument("--in-memory", action="store_true", help="Use in-memory persistence instead of SQLite.")
     parser.add_argument(
         "--dedup-policy",
         choices=("allow", "warn", "reject"),
@@ -678,88 +705,92 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
 
-    # Bootstrap
-    uow, storage, vector_index = bootstrap(args.fixtures)
-    dedup_policy = DeduplicationPolicy(
-        near_duplicate_threshold=args.near_threshold,
-        overlap_threshold=args.overlap_threshold,
+    db_path = args.db or (args.out / "offline_rag.db")
+    uow, storage, vector_index = bootstrap(
+        args.fixtures,
+        db_path=db_path,
+        storage_dir=args.out / "vault",
+        in_memory=args.in_memory,
     )
-    ingestion_service, dedup_service, knowledge_service = build_services(
-        uow, storage, vector_index, dedup_policy
-    )
-
-    # Step 1: ingest all samples
-    successes, failures = ingest_all_samples(
-        ingestion_service, args.samples, dedup_policy=args.dedup_policy
-    )
-    _print_ingest_summary(successes, failures)
-
-    # Step 2: prove exact duplicate rejection
-    evidence = prove_exact_duplicate_rejection(ingestion_service, args.samples)
-    _print_dedup_evidence(evidence)
-
-    # Step 3: versioning update cycle
-    ledger: list[dict[str, Any]] = []
-    if not args.skip_update_cycle and successes:
-        targets = [row["document_id"] for row in successes[:3]]
-        ledger = run_update_cycle(uow, knowledge_service, dedup_service, targets)
-        _print_update_cycle(ledger)
-
-    # Step 4: emit reports
-    json_path = args.out / "phase5-report.json"
-    ledger_csv = args.out / "phase5-versioning-ledger.csv"
-    dup_csv = args.out / "phase5-duplicate-report.csv"
-
-    summary: dict[str, Any] = {
-        "started_at": started_at,
-        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "samples_dir": str(args.samples),
-        "fixtures_dir": str(args.fixtures),
-        "deduplication_policy": {
-            "ingestion_policy": args.dedup_policy,
-            "near_duplicate_threshold": args.near_threshold,
-            "overlap_threshold": args.overlap_threshold,
-        },
-        "ingestion": {"successes": successes, "failures": failures},
-        "exact_duplicate_rejection_evidence": evidence,
-        "update_cycle_ledger": ledger,
-        "counts": {
-            "documents_ingested": len(successes),
-            "documents_failed": len(failures),
-            "documents_with_any_duplicate": sum(
-                1
-                for row in successes
-                if (row.get("duplicate_detection") or {}).get("has_any_duplicate")
-            ),
-            "items_updated_to_v2": len(ledger),
-        },
-    }
-
-    # Step 5 (optional): dump every chunk of every item (all versions)
-    chunks_manifest: dict[str, Any] | None = None
-    if args.dump_chunks:
-        chunks_manifest = dump_chunks(args.out, successes, uow)
-        summary["chunks_dump"] = chunks_manifest
-
-    # Persist all text artifacts
-    json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_versioning_ledger_csv(ledger_csv, successes, ledger)
-    write_duplicate_report_csv(dup_csv, successes, ledger)
-
-    _print_header("[4] ARTIFACTS")
-    print(f"  JSON summary         : {json_path}")
-    print(f"  Versioning ledger    : {ledger_csv}")
-    print(f"  Duplicate report     : {dup_csv}")
-    if chunks_manifest is not None:
-        print(f"  Chunks (JSONL)       : {chunks_manifest['jsonl_index']}")
-        print(f"  Chunks (per-doc dir) : {chunks_manifest['per_document_dir']}")
-        print(
-            f"    └─ {len(chunks_manifest['documents'])} documents, "
-            f"{chunks_manifest['total_chunks']} total chunks (all versions)"
+    try:
+        dedup_policy = DeduplicationPolicy(
+            near_duplicate_threshold=args.near_threshold,
+            overlap_threshold=args.overlap_threshold,
         )
-    print("=" * 78)
+        ingestion_service, dedup_service, knowledge_service = build_services(
+            uow, storage, vector_index, dedup_policy
+        )
 
-    return 0 if not failures else 1
+        successes, failures = ingest_all_samples(
+            ingestion_service, args.samples, dedup_policy=args.dedup_policy
+        )
+        _print_ingest_summary(successes, failures)
+
+        evidence = prove_exact_duplicate_rejection(ingestion_service, args.samples)
+        _print_dedup_evidence(evidence)
+
+        ledger: list[dict[str, Any]] = []
+        if not args.skip_update_cycle and successes:
+            targets = [row["document_id"] for row in successes[:3]]
+            ledger = run_update_cycle(uow, knowledge_service, dedup_service, targets)
+            _print_update_cycle(ledger)
+
+        json_path = args.out / "phase5-report.json"
+        ledger_csv = args.out / "phase5-versioning-ledger.csv"
+        dup_csv = args.out / "phase5-duplicate-report.csv"
+
+        summary: dict[str, Any] = {
+            "started_at": started_at,
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "samples_dir": str(args.samples),
+            "fixtures_dir": str(args.fixtures),
+            "deduplication_policy": {
+                "ingestion_policy": args.dedup_policy,
+                "near_duplicate_threshold": args.near_threshold,
+                "overlap_threshold": args.overlap_threshold,
+            },
+            "ingestion": {"successes": successes, "failures": failures},
+            "exact_duplicate_rejection_evidence": evidence,
+            "update_cycle_ledger": ledger,
+            "counts": {
+                "documents_ingested": len(successes),
+                "documents_failed": len(failures),
+                "documents_with_any_duplicate": sum(
+                    1
+                    for row in successes
+                    if (row.get("duplicate_detection") or {}).get("has_any_duplicate")
+                ),
+                "items_updated_to_v2": len(ledger),
+            },
+        }
+
+        chunks_manifest: dict[str, Any] | None = None
+        if args.dump_chunks:
+            chunks_manifest = dump_chunks(args.out, successes, uow)
+            summary["chunks_dump"] = chunks_manifest
+
+        json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_versioning_ledger_csv(ledger_csv, successes, ledger)
+        write_duplicate_report_csv(dup_csv, successes, ledger)
+
+        _print_header("[4] ARTIFACTS")
+        print(f"  JSON summary         : {json_path}")
+        print(f"  Versioning ledger    : {ledger_csv}")
+        print(f"  Duplicate report     : {dup_csv}")
+        if not args.in_memory:
+            print(f"  SQLite DB            : {db_path}")
+        if chunks_manifest is not None:
+            print(f"  Chunks (JSONL)       : {chunks_manifest['jsonl_index']}")
+            print(f"  Chunks (per-doc dir) : {chunks_manifest['per_document_dir']}")
+            print(
+                f"    └─ {len(chunks_manifest['documents'])} documents, "
+                f"{chunks_manifest['total_chunks']} total chunks (all versions)"
+            )
+        print("=" * 78)
+        return 0 if not failures else 1
+    finally:
+        if hasattr(uow, "close"):
+            uow.close()
 
 
 if __name__ == "__main__":

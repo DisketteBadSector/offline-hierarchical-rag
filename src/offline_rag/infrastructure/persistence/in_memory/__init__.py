@@ -44,13 +44,14 @@ from offline_rag.domain.organization import (
 )
 from offline_rag.domain.rag import RetrievalQuery, RetrievedChunk
 from offline_rag.domain.rfp import FeedbackReport, Proposal, RFP, RFPRepository
-from offline_rag.domain.shared.errors import EntityNotFoundError
+from offline_rag.domain.shared.errors import DomainValidationError, EntityNotFoundError
 from offline_rag.domain.shared.value_objects import (
     CONFIDENTIALITY_RANK,
     LayerIndex,
     NodeIdentifier,
     SimilarityScore,
     VersionTag,
+    compute_persian_token_similarity,
     normalize_persian_text,
 )
 from offline_rag.domain.transfer import (
@@ -384,21 +385,40 @@ class InMemoryVectorIndex(VectorIndexPort):
         for cid in to_delete:
             del self._entries[cid]
 
+    def get_item_vectors(self, source_item_id: str) -> dict[str, tuple[float, ...]]:
+        return {
+            cid: vec
+            for cid, (ch, vec) in self._entries.items()
+            if ch.source_item_id == source_item_id
+        }
+
     @staticmethod
     def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+        if len(a) == 0 or len(a) != len(b):
+            raise DomainValidationError(
+                f"Vector dimension mismatch: query has {len(a)}, indexed chunk has {len(b)}."
+            )
         dot = sum(x * y for x, y in zip(a, b))
         na = math.sqrt(sum(x * x for x in a)) or 1.0
         nb = math.sqrt(sum(y * y for y in b)) or 1.0
         return max(0.0, min(1.0, dot / (na * nb)))
 
     def search(
-        self, query: RetrievalQuery, query_vector: Sequence[float]
+        self,
+        query: RetrievalQuery,
+        query_vector: Sequence[float],
+        allowed_node_ids: Sequence[NodeIdentifier] | None = None,
     ) -> Sequence[RetrievedChunk]:
+        allowed_nodes = (
+            set(allowed_node_ids)
+            if allowed_node_ids is not None
+            else {query.requesting_node_id}
+        )
         max_conf_rank = CONFIDENTIALITY_RANK[query.max_confidentiality]
         results: list[RetrievedChunk] = []
         for chunk, vec in self._entries.values():
             meta = chunk.inherited_metadata
-            if meta.node_id != query.requesting_node_id:
+            if meta.node_id not in allowed_nodes:
                 continue
             if CONFIDENTIALITY_RANK[meta.confidentiality] > max_conf_rank:
                 continue
@@ -409,6 +429,46 @@ class InMemoryVectorIndex(VectorIndexPort):
 
             sim_val = self._cosine(query_vector, vec)
             sim = SimilarityScore(sim_val)
+            if sim.meets_threshold(query.min_similarity):
+                results.append(RetrievedChunk(chunk=chunk, similarity=sim))
+
+        results.sort(key=lambda r: r.similarity.value, reverse=True)
+        return tuple(results[: query.top_k])
+
+    def lexical_search(
+        self,
+        query: RetrievalQuery,
+        allowed_node_ids: Sequence[NodeIdentifier] | None = None,
+    ) -> Sequence[RetrievedChunk]:
+        allowed_nodes = (
+            set(allowed_node_ids)
+            if allowed_node_ids is not None
+            else {query.requesting_node_id}
+        )
+        q_tokens = set(query.normalized_text.lower().split())
+        if not q_tokens:
+            return ()
+        max_conf_rank = CONFIDENTIALITY_RANK[query.max_confidentiality]
+        results: list[RetrievedChunk] = []
+        for chunk, _ in self._entries.values():
+            meta = chunk.inherited_metadata
+            if meta.node_id not in allowed_nodes:
+                continue
+            if CONFIDENTIALITY_RANK[meta.confidentiality] > max_conf_rank:
+                continue
+            if query.domain_filter and meta.domain != query.domain_filter:
+                continue
+            if query.metadata_filters and not meta.matches_filters(query.metadata_filters):
+                continue
+            c_tokens = set(chunk.normalized_text.lower().split())
+            overlap = len(q_tokens & c_tokens)
+            if overlap == 0:
+                continue
+            sim_val = max(
+                round(overlap / len(q_tokens), 6),
+                compute_persian_token_similarity(query.raw_text, chunk.text),
+            )
+            sim = SimilarityScore(min(1.0, sim_val))
             if sim.meets_threshold(query.min_similarity):
                 results.append(RetrievedChunk(chunk=chunk, similarity=sim))
 

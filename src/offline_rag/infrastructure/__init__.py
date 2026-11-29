@@ -10,6 +10,13 @@ from offline_rag.infrastructure.ingestion import (
     MockLvmLayoutAdapter,
     PdfExtractorAdapter,
 )
+from offline_rag.infrastructure.models import (
+    ALLOWED_LOOPBACK_HOSTS,
+    LocalModelRuntimeAdapter,
+    LocalhostOpenAICompatEmbeddingAdapter,
+    LocalhostOpenAICompatLLMAdapter,
+    validate_loopback_endpoint,
+)
 from offline_rag.infrastructure.persistence import (
     DeterministicMockEmbeddingAdapter,
     DeterministicMockLLMAdapter,
@@ -29,9 +36,13 @@ from offline_rag.infrastructure.persistence import (
     InMemoryTransferPackageRepository,
     InMemoryUnitOfWork,
     InMemoryVectorIndex,
+    LocalFilesystemDocumentStorage,
+    SqliteUnitOfWork,
+    SqliteVectorIndex,
 )
 
 __all__ = [
+    "ALLOWED_LOOPBACK_HOSTS",
     "DeterministicMockEmbeddingAdapter",
     "DeterministicMockLLMAdapter",
     "DeterministicMockLVMAdapter",
@@ -55,8 +66,15 @@ __all__ = [
     "InMemoryTransferPackageRepository",
     "InMemoryUnitOfWork",
     "InMemoryVectorIndex",
+    "LocalFilesystemDocumentStorage",
+    "LocalModelRuntimeAdapter",
+    "LocalhostOpenAICompatEmbeddingAdapter",
+    "LocalhostOpenAICompatLLMAdapter",
     "LvmLayoutAssistantPort",
     "MockLvmLayoutAdapter",
     "PdfExtractorAdapter",
+    "SqliteUnitOfWork",
+    "SqliteVectorIndex",
     "load_yaml_dict",
+    "validate_loopback_endpoint",
 ]

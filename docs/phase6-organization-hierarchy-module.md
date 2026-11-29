@@ -21,6 +21,8 @@
 4. **نیازمندی‌های انتقال ویژه هر لایه و گره (`LayerTransferRule` و `NodeTransferConfig`):**
    - پشتیبانی از `required_fields`، `extra_required_fields`، `required_topics`، `excluded_topics`، `detail_level`، `max_length` و `min_judge_score`.
    - متد [`Node.resolve_effective_transfer_rule`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/domain/organization/entities.py#L446-L466) قاعده پایه لایه هدف (`LayerIndex - 1`) را با فیلدهای الزامی اضافی و موضوعات مستثنای گره ادغام کرده و قاعده نهایی انتقال به بالا را تولید می‌کند.
+5. **دسترسی به گره‌های منبع دانش لایه ۴ (`KNOWLEDGE_SOURCE`) در بازیابی:**
+   - متد [`HierarchyApplicationService.resolve_readable_knowledge_node_ids`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/application/services/__init__.py#L156-L167) علاوه بر خود گره، فرزندان مستقیم از نوع `KNOWLEDGE_SOURCE` را در صورت رعایت سقف محرمانگی گره والد در اختیار [`RAGContextPackage`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/domain/rag/__init__.py#L31-L59) و `VectorIndexPort.search` قرار می‌دهد.
 
 ---
 

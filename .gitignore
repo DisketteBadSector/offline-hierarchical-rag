@@ -1,5 +1,6 @@
 # Project specific scripts and docs
 RepoDoc.sh
+RepoDoc.ps1
 code-doc.md
 
 # Virtual environments
