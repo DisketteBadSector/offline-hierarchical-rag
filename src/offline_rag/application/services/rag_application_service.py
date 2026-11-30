@@ -84,6 +84,13 @@ class RAGApplicationService:
                     "retrieved_citations_json": json.dumps(list(retrieved_refs), ensure_ascii=False),
                     "answer_text": response.answer_text,
                     "uncertainty_declared": int(response.uncertainty_declared),
+                    "uncertainty_reason": response.uncertainty_reason,
+                    "suggested_issue_ids_json": json.dumps(
+                        list(response.suggested_issue_ids), ensure_ascii=False
+                    ),
+                    "suggested_executor_ids_json": json.dumps(
+                        list(response.suggested_executor_ids), ensure_ascii=False
+                    ),
                     "created_at": utc_now().isoformat(),
                 },
             )

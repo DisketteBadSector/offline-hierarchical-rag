@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Sequence
+from uuid import uuid4
 
 from offline_rag.application.ports import (
     CSVTransferExporterPort,
@@ -39,6 +40,7 @@ from offline_rag.domain.organization import (
     NodeTransferConfig,
     OrganizationHierarchyValidator,
 )
+from offline_rag.domain.shared.base import utc_now
 from offline_rag.domain.shared.errors import EntityNotFoundError, HierarchyRuleViolationError
 from offline_rag.domain.shared.value_objects import (
     CONFIDENTIALITY_RANK,
@@ -337,7 +339,7 @@ class TransferApplicationService:
 
             prev_accepted = self._uow.transfers.get_latest_accepted_by_node(source_node_id)
             existing = self._uow.transfers.list_by_node(source_node_id)
-            next_seq = len(existing) + 1
+            next_seq = max((p.version_tag.sequence_number for p in existing), default=0) + 1
             version_tag = VersionTag(sequence_number=next_seq)
 
             effective_required = node.effective_required_fields(rule)
@@ -417,7 +419,27 @@ class TransferApplicationService:
                 f"No TransferPackage found for child node '{child_node_id}'."
             )
         prev_accepted = self._uow.transfers.get_latest_accepted_by_node(child_node_id)
-        return latest.resolve_delivery(previous_accepted_package=prev_accepted)
+        resolution = latest.resolve_delivery(previous_accepted_package=prev_accepted)
+        recorder = getattr(self._uow, "record_operational_row", None)
+        if recorder is not None:
+            with self._uow:
+                recorder(
+                    "transfer_delivery_logs",
+                    {
+                        "delivery_id": f"DEL-{uuid4().hex[:12]}",
+                        "requesting_parent_node_id": str(
+                            resolution.delivered_package.target_parent_node_id
+                        ),
+                        "child_node_id": str(child_node_id),
+                        "delivered_package_id": resolution.delivered_package.package_id,
+                        "rejected_latest_package_id": resolution.rejected_latest_package_id,
+                        "used_fallback": int(resolution.used_previous_accepted_fallback),
+                        "warning_message": resolution.warning_message,
+                        "delivered_at": utc_now().isoformat(),
+                    },
+                )
+                self._uow.commit()
+        return resolution
 
     def export_package_csv(self, package: TransferPackage) -> str:
         """Export a TransferPackage using the configured CSVTransferExporterPort."""

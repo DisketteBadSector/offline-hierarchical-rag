@@ -71,6 +71,7 @@ def test_hybrid_ranker_pure_rrf_boosts_dual_hits() -> None:
 
     fused = HybridRanker.fuse(vec_hits, lex_hits, top_k=3, rrf_k=60)
     assert [rc.chunk.chunk_id for rc in fused] == ["C-2", "C-1", "C-3"]
+    assert fused[0].similarity.value > fused[1].similarity.value > 0.65
 
 
 def test_structure_aware_context_packer_default_4800_dedup_and_budget() -> None:

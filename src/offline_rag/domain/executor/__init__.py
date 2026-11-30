@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Iterable, Sequence
+from types import MappingProxyType
+from typing import Iterable, Mapping, Sequence
 
 from offline_rag.domain.shared.base import AggregateRoot
 from offline_rag.domain.shared.errors import DomainValidationError
@@ -23,6 +24,7 @@ class Executor(AggregateRoot):
         past_project_ids: Iterable[str] = (),
         authored_knowledge_ids: Iterable[str] = (),
         availability_status: str = "available",
+        metadata: Mapping[str, str] | None = None,
     ) -> None:
         if not isinstance(executor_id, str) or not executor_id.strip():
             raise DomainValidationError("Executor.executor_id cannot be empty.")
@@ -56,6 +58,9 @@ class Executor(AggregateRoot):
             k.strip() for k in authored_knowledge_ids if isinstance(k, str) and k.strip()
         ]
         self._availability_status = availability_status.strip() or "available"
+        self._metadata: Mapping[str, str] = MappingProxyType(
+            {str(k): str(v) for k, v in metadata.items()} if metadata else {}
+        )
 
     @property
     def executor_id(self) -> str:
@@ -88,6 +93,10 @@ class Executor(AggregateRoot):
     @property
     def availability_status(self) -> str:
         return self._availability_status
+
+    @property
+    def metadata(self) -> Mapping[str, str]:
+        return self._metadata
 
     def matches_expertise(self, query_domain: str) -> bool:
         target = normalize_persian_text(query_domain).lower()

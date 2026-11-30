@@ -494,6 +494,9 @@ class InMemoryDocumentStorage(DocumentStoragePort):
     def exists(self, document_key: str) -> bool:
         return document_key in self._store
 
+    def delete_document(self, document_key: str) -> None:
+        self._store.pop(document_key, None)
+
 
 class InMemoryCSVTransferExporter(CSVTransferExporterPort):
     """Deterministic CSV exporter for TransferPackages."""

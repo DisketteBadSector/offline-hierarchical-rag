@@ -288,6 +288,7 @@ class OfflineModelSpec(AggregateRoot):
         source_name: str = "",
         weights_format: str = "",
         local_weights_path: str = "",
+        evaluation_notes: str = "",
     ) -> None:
         if not isinstance(model_id, str) or not model_id.strip():
             raise DomainValidationError("OfflineModelSpec.model_id cannot be empty.")
@@ -335,6 +336,7 @@ class OfflineModelSpec(AggregateRoot):
         self._source_name = source_name.strip()
         self._weights_format = weights_format.strip()
         self._local_weights_path = local_weights_path.strip()
+        self._evaluation_notes = str(evaluation_notes or "").strip()
 
     @property
     def model_id(self) -> str:
@@ -379,6 +381,10 @@ class OfflineModelSpec(AggregateRoot):
     @property
     def local_weights_path(self) -> str:
         return self._local_weights_path
+
+    @property
+    def evaluation_notes(self) -> str:
+        return self._evaluation_notes
 
     def supports_task(self, task_name: str) -> bool:
         if task_name in self._supported_tasks:

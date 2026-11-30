@@ -139,7 +139,6 @@ class KnowledgeChunk(Entity):
                 "KnowledgeChunk.inherited_metadata must be a MetadataRecord."
             )
 
-        # Resolve sequence_index / chunk_index
         resolved_idx = sequence_index if sequence_index is not None else chunk_index
         if (
             resolved_idx is None
@@ -151,7 +150,6 @@ class KnowledgeChunk(Entity):
                 "KnowledgeChunk requires a non-negative integer sequence_index / chunk_index."
             )
 
-        # Resolve SourceReference, source_item_id, and version_tag
         if source_reference is not None:
             if not isinstance(source_reference, SourceReference):
                 raise DomainValidationError(
@@ -194,7 +192,6 @@ class KnowledgeChunk(Entity):
                 heading_path=tuple(section_heading_path),
             )
 
-        # Resolve character boundary offsets
         resolved_start = (
             context_boundary_start
             if context_boundary_start is not None
@@ -644,6 +641,42 @@ class KnowledgeItem(AggregateRoot):
             raise DomainValidationError("LVM extracted_notes cannot be empty.")
         self._lvm_extracted_notes = extracted_notes.strip()
         self._requires_lvm_interpretation = True
+
+    @classmethod
+    def rehydrate(
+        cls,
+        *,
+        item_id: str,
+        title: str,
+        scope: KnowledgeScope,
+        metadata: MetadataRecord,
+        document_format: DocumentFormat,
+        versions: Sequence[KnowledgeVersion],
+        source_path: str | None = None,
+        requires_lvm_interpretation: bool = False,
+        lvm_extracted_notes: str | None = None,
+    ) -> KnowledgeItem:
+        if not versions:
+            raise DomainValidationError(f"Cannot rehydrate KnowledgeItem '{item_id}' with empty versions.")
+        first_ver = versions[0]
+        item = cls(
+            item_id=item_id,
+            title=title,
+            scope=scope,
+            metadata=first_ver.metadata_snapshot,
+            initial_content_hash=first_ver.content_hash,
+            document_format=document_format,
+            initial_chunks=first_ver.chunks,
+            initial_change_reason=first_ver.change_reason,
+            source_path=source_path,
+            requires_lvm_interpretation=requires_lvm_interpretation,
+        )
+        if lvm_extracted_notes:
+            item._lvm_extracted_notes = lvm_extracted_notes
+        item._versions = list(versions)
+        item._metadata = metadata
+        item.pull_domain_events()
+        return item
 
     @classmethod
     def from_generated_answer(

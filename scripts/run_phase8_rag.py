@@ -40,13 +40,6 @@ DEFAULT_SAMPLES = REPO_ROOT / "data" / "sample-documents"
 DEFAULT_OUT = REPO_ROOT / "temp" / "phase8-report"
 
 
-def _unlink_sqlite_files(db_path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
-        candidate = Path(f"{db_path}{suffix}")
-        if candidate.exists():
-            candidate.unlink()
-
-
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -56,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--samples", type=Path, default=DEFAULT_SAMPLES)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--db", type=Path, default=None)
+    parser.add_argument("--reset-db", action="store_true")
     parser.add_argument("--in-memory", action="store_true")
     args = parser.parse_args(argv)
 
@@ -68,8 +62,9 @@ def main(argv: list[str] | None = None) -> int:
         vec_index: Any = InMemoryVectorIndex()
         storage: Any = InMemoryDocumentStorage()
     else:
-        _unlink_sqlite_files(db_path)
-        uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, args.fixtures)
+        uow = FixtureConfigLoader.bootstrap_sqlite_uow(
+            db_path, args.fixtures, reset=args.reset_db or (args.db is None)
+        )
         vec_index = uow.vector_index
         storage = LocalFilesystemDocumentStorage(args.out / "vault")
 
@@ -123,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             requesting_node_id=NodeIdentifier("N-200"),
             top_k=4,
             max_confidentiality="internal",
+            domain_filter="مخزن دانش",
         )
         r1 = rag_svc.answer_query(q1)
         promoted = rag_svc.promote_response_to_knowledge(
@@ -164,11 +160,9 @@ def main(argv: list[str] | None = None) -> int:
             },
             judge_explanation="امتیاز کامل داوری",
         )
-        parent_ref = (
-            uow.knowledge.list_by_node(NodeIdentifier("N-100"))[0]
-            .active_chunks[0]
-            .citation_reference
-        )
+        derived_parent_item = uow.knowledge.get_by_id("TRK-P8-PKG-200")
+        assert derived_parent_item is not None
+        parent_ref = derived_parent_item.active_chunks[0].citation_reference
         llm_parent = DeterministicMockLLMAdapter(
             canned_response=json.dumps(
                 {

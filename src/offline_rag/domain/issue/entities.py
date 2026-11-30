@@ -277,15 +277,26 @@ class SubIssue(Entity):
     def update_status_and_progress(
         self,
         progress: ProgressPercentage,
-        status: IssueStatus | None = None,
+        status: IssueStatus | str | None = None,
     ) -> None:
         if not isinstance(progress, ProgressPercentage):
             raise DomainValidationError("progress must be a ProgressPercentage.")
-        self._progress = progress
+        target: IssueStatus | None = None
         if status is not None:
-            self._status = status
-        elif progress.is_completed:
-            self._status = IssueStatus.RESOLVED
+            try:
+                target = status if isinstance(status, IssueStatus) else IssueStatus(str(status))
+            except ValueError as exc:
+                raise DomainValidationError(f"Invalid IssueStatus: {status}") from exc
+        elif progress.is_completed and self._status != IssueStatus.ARCHIVED:
+            target = IssueStatus.RESOLVED
+
+        if target is not None and target != self._status:
+            if target not in ALLOWED_ISSUE_TRANSITIONS[self._status]:
+                raise InvariantViolationError(
+                    f"Illegal SubIssue status transition from '{self._status.value}' to '{target.value}'."
+                )
+            self._status = target
+        self._progress = progress
 
 
 class Issue(AggregateRoot):
@@ -300,6 +311,7 @@ class Issue(AggregateRoot):
         priority: str = "medium",
         progress: ProgressPercentage | None = None,
         sub_issues: Sequence[SubIssue] = (),
+        proposed_solution: str | None = None,
     ) -> None:
         if not isinstance(issue_id, str) or not issue_id.strip():
             raise DomainValidationError("Issue.issue_id cannot be empty.")
@@ -333,7 +345,11 @@ class Issue(AggregateRoot):
         self._priority = priority
         self._progress = progress if progress is not None else ProgressPercentage(0.0)
         self._sub_issues: list[SubIssue] = []
-        self._proposed_solution: str | None = None
+        self._proposed_solution: str | None = (
+            proposed_solution.strip()
+            if isinstance(proposed_solution, str) and proposed_solution.strip()
+            else None
+        )
 
         for sub in sub_issues:
             self._append_sub_issue_unchecked(sub)

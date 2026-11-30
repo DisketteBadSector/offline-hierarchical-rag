@@ -130,6 +130,7 @@ class IssueSimilarityMatcher:
         description: str,
         existing_issues: Sequence[Issue] = (),
         default_domain: str = "عمومی",
+        precomputed_matches: Sequence[IssueSimilarityMatch] | None = None,
     ) -> tuple[str, str]:
         combined_text = normalize_persian_text(f"{title} {description}").lower()
         if any(kw in combined_text for kw in ("بحرانی", "مسدودکننده", "توقف", "امنیتی", "critical")):
@@ -141,7 +142,11 @@ class IssueSimilarityMatcher:
         else:
             priority = "medium"
 
-        matches = self.match_candidate(title, description, existing_issues)
+        matches = (
+            precomputed_matches
+            if precomputed_matches is not None
+            else self.match_candidate(title, description, existing_issues)
+        )
         if matches:
             best_id = matches[0].existing_issue_id
             for iss in existing_issues:

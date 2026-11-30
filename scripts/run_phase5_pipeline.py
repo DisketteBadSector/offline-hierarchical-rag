@@ -71,7 +71,6 @@ DEFAULT_SAMPLES = REPO_ROOT / "data" / "sample-documents"
 DEFAULT_FIXTURES = REPO_ROOT / "data" / "fixtures"
 DEFAULT_OUT = REPO_ROOT / "temp" / "phase5-report"
 
-# (relative path, owner node, confidentiality)
 SAMPLE_DOCUMENTS: tuple[tuple[str, str, str], ...] = (
     ("docx/managerial-report-parent-org-a.docx", "N-100", "internal"),
     ("docx/strategic-quarterly-report.docx", "N-100", "internal"),
@@ -82,10 +81,6 @@ SAMPLE_DOCUMENTS: tuple[tuple[str, str, str], ...] = (
     ("pdf/versioning-and-confidentiality-policy.pdf", "N-200", "internal"),
 )
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def _safe_doc_id(relative_path: str) -> str:
     """Derive a filesystem-safe, deterministic document_id from a relative path."""
@@ -197,18 +192,7 @@ def _serialize_chunk(chk: Any) -> dict[str, Any]:
 
 def _mutate_text(text: str) -> str:
     """Append an update marker so the new content hash differs from v1."""
-    return f"{text}\n\n[به‌روزرسانی فاز ۵ — بازبینی محتوا و افزودن یادداشت نسخه دوم.]"
-
-
-# ---------------------------------------------------------------------------
-# Pipeline steps
-# ---------------------------------------------------------------------------
-
-def _unlink_sqlite_files(db_path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
-        candidate = Path(f"{db_path}{suffix}")
-        if candidate.exists():
-            candidate.unlink()
+    return f"{text}\n\n[به‌روزرسانی فاز ۵: بازبینی محتوا و افزودن یادداشت نسخه دوم.]"
 
 
 def bootstrap(
@@ -217,6 +201,7 @@ def bootstrap(
     db_path: Path | None = None,
     storage_dir: Path | None = None,
     in_memory: bool = False,
+    reset_db: bool = True,
 ) -> tuple[Any, Any, Any]:
     if in_memory:
         uow = FixtureConfigLoader.bootstrap_in_memory_uow(fixtures_dir)
@@ -225,8 +210,7 @@ def bootstrap(
         return uow, storage, vector_index
 
     resolved_db = db_path or (DEFAULT_OUT / "offline_rag.db")
-    _unlink_sqlite_files(resolved_db)
-    uow = FixtureConfigLoader.bootstrap_sqlite_uow(resolved_db, fixtures_dir)
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(resolved_db, fixtures_dir, reset=reset_db)
     storage = LocalFilesystemDocumentStorage(storage_dir or (DEFAULT_OUT / "vault"))
     vector_index = getattr(uow, "vector_index", None) or SqliteVectorIndex(uow.connection)
     return uow, storage, vector_index
@@ -360,7 +344,6 @@ def run_update_cycle(
             ledger.append({"item_id": item_id, "error": "not found"})
             continue
 
-        # 1. Duplicate check before update (must exclude self)
         pre_update_dedup = knowledge_service.check_duplicate_before_update(
             item_id=item_id,
             content_hash=f"MUTATED-{item_id}",
@@ -368,7 +351,6 @@ def run_update_cycle(
             deduplication_service=dedup_service,
         )
 
-        # 2. Build v2 chunks with mutated text and a matching SourceReference for v2
         v2 = item.active_version_tag.next_version()
         mutated_metadata = item.metadata.with_active_version(v2)
         mutated_chunks = tuple(
@@ -380,7 +362,6 @@ def run_update_cycle(
             for chk in item.active_chunks
         )
 
-        # 3. Apply update via application service
         updated = knowledge_service.update_knowledge_item(
             item_id=item_id,
             content_hash=f"MUTATED-{item_id}",
@@ -389,7 +370,6 @@ def run_update_cycle(
             diff_summary="افزودن یادداشت نسخه دوم و بازبینی محتوا",
         )
 
-        # 4. Inspect v1 (old version) safely — fetch once, then narrow
         v1_snapshot = updated.get_version("v1")
         v1_present = v1_snapshot is not None
         v1_is_active: bool | None = None
@@ -417,10 +397,6 @@ def run_update_cycle(
         )
     return ledger
 
-
-# ---------------------------------------------------------------------------
-# CSV writers
-# ---------------------------------------------------------------------------
 
 def write_versioning_ledger_csv(
     path: Path,
@@ -511,10 +487,6 @@ def write_duplicate_report_csv(
                 ]
             )
 
-
-# ---------------------------------------------------------------------------
-# Chunk dumping (--dump-chunks)
-# ---------------------------------------------------------------------------
 
 def dump_chunks(
     out_dir: Path,
@@ -608,10 +580,6 @@ def dump_chunks(
     return manifest
 
 
-# ---------------------------------------------------------------------------
-# CLI / output
-# ---------------------------------------------------------------------------
-
 def _print_header(title: str) -> None:
     print("=" * 78)
     print(title)
@@ -622,7 +590,7 @@ def _print_ingest_summary(
     successes: list[dict[str, Any]],
     failures: list[dict[str, Any]],
 ) -> None:
-    _print_header(f"[1] INGESTION — {len(successes)} ok / {len(failures)} failed")
+    _print_header(f"[1] INGESTION - {len(successes)} ok / {len(failures)} failed")
     for row in successes:
         det = row.get("duplicate_detection") or {}
         dup_tag = ""
@@ -671,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--db", type=Path, default=None, help="SQLite database path (default: <out>/offline_rag.db).")
+    parser.add_argument("--reset-db", action="store_true", help="Reset SQLite database before running.")
     parser.add_argument("--in-memory", action="store_true", help="Use in-memory persistence instead of SQLite.")
     parser.add_argument(
         "--dedup-policy",
@@ -711,6 +680,7 @@ def main(argv: list[str] | None = None) -> int:
         db_path=db_path,
         storage_dir=args.out / "vault",
         in_memory=args.in_memory,
+        reset_db=args.reset_db or (args.db is None),
     )
     try:
         dedup_policy = DeduplicationPolicy(

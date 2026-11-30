@@ -1,17 +1,12 @@
-"""Document Ingestion Application Service (Phase 4 - Section 7.2, 7.3, 7.4, 7.5).
-
-Phase 5 integration: optional exact/near-duplicate and overlap detection runs
-between chunking and persistence. Behavior is controlled by ``deduplication_policy``:
-
-- ``"allow"``  : no duplicate check is performed.
-- ``"warn"``   : detection is executed; findings are returned in the result.
-- ``"reject"`` : detection is executed; any finding raises ``InvariantViolationError``.
-"""
+"""Document Ingestion Application Service (Phase 4 & Phase 5)."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
+from uuid import uuid4
 
 from offline_rag.application.ports import (
     DocumentStoragePort,
@@ -35,6 +30,7 @@ from offline_rag.domain.knowledge import (
     KnowledgeVersion,
     MetadataRecord,
 )
+from offline_rag.domain.shared.base import utc_now
 from offline_rag.domain.shared.errors import (
     DomainValidationError,
     EntityNotFoundError,
@@ -51,8 +47,6 @@ VALID_DEDUPLICATION_POLICIES: tuple[str, ...] = ("allow", "warn", "reject")
 
 @dataclass(frozen=True)
 class DocumentIngestionResult:
-    """Structured result returned by DocumentIngestionService after ingesting a document."""
-
     knowledge_item: KnowledgeItem
     active_version: KnowledgeVersion
     chunks: tuple[KnowledgeChunk, ...]
@@ -63,7 +57,7 @@ class DocumentIngestionResult:
 
 
 class DocumentIngestionService:
-    """Application service orchestrating end-to-end offline document ingestion (DOC, DOCX, PDF)."""
+    """Application service orchestrating offline document ingestion (DOC, DOCX, PDF)."""
 
     def __init__(
         self,
@@ -100,7 +94,6 @@ class DocumentIngestionService:
         enforce_strict_node_confidentiality: bool = False,
         deduplication_policy: str = "allow",
     ) -> DocumentIngestionResult:
-        """Ingest a local DOC, DOCX, or PDF file into a controlled KnowledgeItem, Version, and Chunks."""
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"Document file not found: {path}")
@@ -135,7 +128,6 @@ class DocumentIngestionService:
         enforce_strict_node_confidentiality: bool = False,
         deduplication_policy: str = "allow",
     ) -> DocumentIngestionResult:
-        """Ingest raw document bytes (DOC, DOCX, or PDF) and persist KnowledgeItem + KnowledgeChunks."""
         if not isinstance(owner_node_id, NodeIdentifier):
             raise DomainValidationError("owner_node_id must be a NodeIdentifier.")
         if not isinstance(metadata, MetadataRecord):
@@ -146,7 +138,6 @@ class DocumentIngestionService:
                 f"Allowed: {VALID_DEDUPLICATION_POLICIES}"
             )
 
-        # 1. Validate owner Node existence and confidentiality alignment
         node = self._uow.nodes.get_by_id(owner_node_id)
         if node is None:
             raise EntityNotFoundError(
@@ -165,7 +156,6 @@ class DocumentIngestionService:
                 f"Node '{owner_node_id}' ceiling ('{node.confidentiality}')."
             )
 
-        # 2. Select extractor adapter by file extension / format and extract content
         extractor = self._extractor_registry.get_extractor(file_extension_or_format)
         extracted = extractor.extract_from_bytes(raw_bytes=raw_bytes, document_id=document_id)
 
@@ -176,20 +166,26 @@ class DocumentIngestionService:
                 flagged_lvm_pages=extracted.flagged_lvm_pages or (1,),
             )
 
-        # 3. Run optional LVM layout assistant if document is flagged
-        v1_tag = metadata.active_version_tag
-        assert v1_tag is not None
+        existing_item = self._uow.knowledge.get_by_id(document_id)
+        if existing_item is not None and deduplication_policy != "reject":
+            target_vtag = existing_item.active_version_tag.next_version()
+            eff_metadata = metadata.with_active_version(target_vtag)
+        else:
+            assert metadata.active_version_tag is not None
+            target_vtag = metadata.active_version_tag
+            eff_metadata = metadata
+
         lvm_used = False
         if extracted.requires_lvm_assistance and self._lvm_assistant is not None:
             extracted = self._lvm_assistant.enrich_extracted_content(
-                extracted=extracted, version_id=v1_tag.tag
+                extracted=extracted, version_id=target_vtag.tag
             )
             lvm_used = True
 
         chunks = self._chunker.chunk_document(
             extracted=extracted,
-            version_tag=v1_tag,
-            inherited_metadata=metadata,
+            version_tag=target_vtag,
+            inherited_metadata=eff_metadata,
         )
 
         need_dedup = deduplication_policy != "allow" and self._deduplication_service is not None
@@ -198,12 +194,14 @@ class DocumentIngestionService:
         if chunks and self._embedding_port is not None and (need_dedup or need_index):
             precomputed_vecs = self._embedding_port.embed_batch([chk.text for chk in chunks])
 
+        content_hash = extracted.raw_content_hash or "hash-v1"
         dedup_result: DuplicateDetectionResult | None = None
         if need_dedup and self._deduplication_service is not None:
             dedup_result = self._deduplication_service.detect_for_chunks(
                 node_id=owner_node_id,
                 candidate_chunks=chunks,
-                content_hash=extracted.raw_content_hash or "hash-v1",
+                content_hash=content_hash,
+                exclude_item_id=document_id if existing_item is not None and deduplication_policy != "reject" else None,
                 candidate_vectors=precomputed_vecs,
             )
             if deduplication_policy == "reject" and dedup_result.has_any_duplicate:
@@ -214,52 +212,122 @@ class DocumentIngestionService:
                     f"overlap={[m.existing_item_id for m in dedup_result.overlap_matches]}"
                 )
 
-        scope = KnowledgeScope(
-            owner_node_id=owner_node_id,
-            confidentiality=metadata.confidentiality,
-            usage_domain=metadata.domain,
-        )
-        item = KnowledgeItem(
-            item_id=document_id,
-            title=title,
-            scope=scope,
-            metadata=metadata,
-            initial_content_hash=extracted.raw_content_hash or "hash-v1",
-            document_format=extracted.file_format,
-            initial_chunks=chunks,
-            initial_change_reason="Initial document ingestion (v1)",
-            source_path=source_path,
-            requires_lvm_interpretation=extracted.requires_lvm_assistance,
-        )
+        if existing_item is not None:
+            item = existing_item
+            item.add_version(
+                content_hash=content_hash,
+                change_reason=f"Re-ingested document ({target_vtag.tag})",
+                chunks=chunks,
+                updated_metadata=eff_metadata,
+            )
+        else:
+            scope = KnowledgeScope(
+                owner_node_id=owner_node_id,
+                confidentiality=eff_metadata.confidentiality,
+                usage_domain=eff_metadata.domain,
+            )
+            item = KnowledgeItem(
+                item_id=document_id,
+                title=title,
+                scope=scope,
+                metadata=eff_metadata,
+                initial_content_hash=content_hash,
+                document_format=extracted.file_format,
+                initial_chunks=chunks,
+                initial_change_reason="Initial document ingestion (v1)",
+                source_path=source_path,
+                requires_lvm_interpretation=extracted.requires_lvm_assistance,
+            )
         if lvm_used and extracted.lvm_annotations:
             item.attach_lvm_interpretation("\n".join(extracted.lvm_annotations))
 
         storage_uri: str | None = None
-        with self._uow:
-            if self._document_storage is not None:
-                storage_key = (
-                    f"{owner_node_id}/{document_id}@{v1_tag.tag}.{extracted.file_format.value.lower()}"
-                )
-                storage_uri = self._document_storage.save_document(storage_key, raw_bytes)
+        storage_key: str | None = None
+        recorder = getattr(self._uow, "record_operational_row", None)
+        now_iso = utc_now().isoformat()
 
-            self._uow.knowledge.save(item)
+        try:
+            with self._uow:
+                if self._document_storage is not None:
+                    storage_key = (
+                        f"{owner_node_id}/{document_id}@{target_vtag.tag}.{extracted.file_format.value.lower()}"
+                    )
+                    storage_uri = self._document_storage.save_document(storage_key, raw_bytes)
+                    if recorder is not None:
+                        recorder(
+                            "file_artifacts",
+                            {
+                                "artifact_id": f"ART-{uuid4().hex[:12]}",
+                                "node_id": str(owner_node_id),
+                                "item_id": item.item_id,
+                                "version_tag": target_vtag.tag,
+                                "storage_key": storage_key,
+                                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                                "byte_size": len(raw_bytes),
+                                "created_at": now_iso,
+                            },
+                        )
 
-            if self._vector_index is not None and self._embedding_port is not None:
-                vecs = (
-                    precomputed_vecs
-                    if precomputed_vecs is not None
-                    else (self._embedding_port.embed_batch([chk.text for chk in chunks]) if chunks else ())
-                )
-                self._vector_index.remove_item_chunks(item.item_id)
-                for chk, vec in zip(chunks, vecs):
-                    self._vector_index.index_chunk(chk, vec)
+                self._uow.knowledge.save(item)
 
-            self._uow.commit()
+                if recorder is not None and dedup_result is not None:
+                    matches_payload = {
+                        "exact": list(dedup_result.exact_matches),
+                        "near": [
+                            {
+                                "item_id": m.existing_item_id,
+                                "version_id": m.existing_version_id,
+                                "similarity": m.similarity.value,
+                            }
+                            for m in dedup_result.near_duplicate_matches
+                        ],
+                        "overlap": [
+                            {
+                                "item_id": m.existing_item_id,
+                                "version_id": m.existing_version_id,
+                                "similarity": m.similarity.value,
+                            }
+                            for m in dedup_result.overlap_matches
+                        ],
+                    }
+                    recorder(
+                        "duplicate_detections",
+                        {
+                            "detection_id": f"DUP-{uuid4().hex[:12]}",
+                            "node_id": str(owner_node_id),
+                            "candidate_item_id": item.item_id,
+                            "query_content_hash": dedup_result.query_content_hash,
+                            "is_exact_duplicate": int(dedup_result.is_exact_duplicate),
+                            "has_any_duplicate": int(dedup_result.has_any_duplicate),
+                            "matches_json": json.dumps(matches_payload, ensure_ascii=False),
+                            "created_at": now_iso,
+                        },
+                    )
+
+                if self._vector_index is not None and self._embedding_port is not None:
+                    vecs = (
+                        precomputed_vecs
+                        if precomputed_vecs is not None
+                        else (
+                            self._embedding_port.embed_batch([chk.text for chk in chunks])
+                            if chunks
+                            else ()
+                        )
+                    )
+                    self._vector_index.remove_item_chunks(item.item_id)
+                    for chk, vec in zip(item.active_chunks, vecs):
+                        self._vector_index.index_chunk(chk, vec)
+
+                self._uow.commit()
+        except BaseException:
+            if storage_key is not None and self._document_storage is not None:
+                self._document_storage.delete_document(storage_key)
+            raise
 
         return DocumentIngestionResult(
             knowledge_item=item,
             active_version=item.active_version,
-            chunks=chunks,
+            chunks=item.active_chunks,
             extracted_content=extracted,
             lvm_assisted=lvm_used,
             storage_uri=storage_uri,

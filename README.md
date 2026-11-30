@@ -27,7 +27,7 @@
 
 پروژه در **۱۶ فاز اجرایی** سازمان‌دهی شده است. هر فاز یک فایل مستند مستقل در `docs/` دارد.
 
-**هم‌اکنون فاز ۴ به پایان رسیده است.**
+**هم‌اکنون فاز ۸ (به همراه زیرساخت پایدار SQLite برای کل ۱۶ فاز) به پایان رسیده است.**
 
 ### فازهای تکمیل‌شده
 
@@ -36,11 +36,15 @@
 | ۱ | راه‌اندازی پروژه و کشف دامنه | ساختار DDD، Value Objectها، فیکسچرهای `layers.yaml` و `nodes.yaml`، قواعد R-01 تا R-08 |
 | ۲ | خط پایه مدل‌های آفلاین | `models.yaml`، اسکریپت بنچمارک `scripts/test/benchmark_offline_models.py`، پشتیبانی از نقش‌های embedding / llm / lvm |
 | ۳ | مدیریت پرامپت و رجیستری مدل | ۱۲ فایل پرامپت نسخه‌بندی‌شده در `data/prompts/`، `PromptAssembler`، `ModelRegistryRepository` |
-| ۴ | پایه استخراج و خردسازی اسناد | `DocumentIngestionService`، آداپتورهای Docling برای DOC/DOCX/PDF، `KnowledgeChunker`، `SourceReference`، `MetadataRecord`، LVM Layout Assistant (Mock) |
+| ۴ | پایه استخراج و خردسازی اسناد | `DocumentIngestionService`، آداپتورهای Docling برای DOC/DOCX/PDF، `KnowledgeChunker`، `SourceReference`، `MetadataRecord`، LVM Layout Assistant |
+| ۵ | نسخه‌بندی، خردسازی و تشخیص تکرار | چرخه عمر نسخه‌های تغییرناپذیر دانش، `KnowledgeDeduplicationService`، ذخیره‌ساز محلی اتمیک با SHA-256 |
+| ۶ | ماژول سلسله‌مراتب سازمانی | `HierarchyApplicationService`، مسیر اجدادی گره‌ها (`NodePath`)، مرزهای `LEAF` و `KNOWLEDGE_SOURCE`، قواعد R-01 تا R-08 |
+| ۷ | مدل‌سازی مسئله و زیرمسئله | `IssueApplicationService`، گراف وابستگی بدون دور (`DAG`)، ماشین وضعیت محافظت‌شده و `IssueSimilarityMatcher` |
+| ۸ | هسته RAG آفلاین و پایگاه داده SQLite | `RAGApplicationService`، بازیابی هیبرید برداری + `FTS5 BM25`، `CitationFirewall` و `SqliteUnitOfWork` (۳۰ جدول ۱۶فازی با WAL و Savepoint) |
 
 ### فازهای پیش‌رو
 
-فازهای ۵ تا ۱۶ شامل پیاده‌سازی نمایه برداری واقعی، اتصال به سرور مدل محلی، RAG End-to-End، انتقال دانش چرخه‌ای، داوری LLM واقعی، RFP و ارزیابی پیشنهاد، و رابط‌های کاربری است.
+فازهای ۹ تا ۱۶ شامل تکمیل سرویس‌های تحلیل مجری و گراف IKE، داوری خودکار LLM، پردازش چرخه‌ای گره‌ها، ردیابی پروژه‌ها و شکاف‌های پژوهشی، تولید RFP و ارزیابی پیشنهادها، تنظیم پرامپت‌ها و مستندسازی نهایی است.
 
 ---
 
@@ -89,9 +93,13 @@ offline-hierarchical-rag/
 │       └── pdf/                      
 │
 ├── scripts/
-│   └── test‍/
+│   ├── run_phase5_pipeline.py
+│   ├── run_phase6_hierarchy.py
+│   ├── run_phase7_issues.py
+│   ├── run_phase8_rag.py
+│   └── test/
 │       ├── benchmark_offline_models.py
-│       ├── extract_with_docling.py.py #اسکریپت استخراج متن از اسناد
+│       ├── extract_with_docling.py
 │       └── _common.py
 │
 ├── src/offline_rag/
@@ -115,7 +123,8 @@ offline-hierarchical-rag/
 │   └── infrastructure/                # لایه زیرساخت
 │       ├── config/                    # FixtureConfigLoader، YamlPromptTemplateRepository
 │       ├── ingestion/                 # Docling adapters، Mock LVM
-│       └── persistence/in_memory/     # In-Memory Repositories و Test Doubles
+│       ├── models/                    # آداپتورهای مدل محلی (Loopback-only)
+│       └── persistence/               # پایدارسازی SQLite (۱۶فازی)، فایل‌سیستم و In-Memory
 │
 ├── tests/
 │   └── unit/                          # تست پروژه

@@ -521,7 +521,6 @@ class MetadataRecord:
                 f"Invalid MetadataRecord.confidentiality '{self.confidentiality}'."
             )
 
-        # Resolve initial_version_tag and initial_version_id
         raw_init = (
             self.initial_version_tag
             if self.initial_version_tag is not None
@@ -533,7 +532,6 @@ class MetadataRecord:
             )
         resolved_init = VersionTag.from_version_id(raw_init)
 
-        # Resolve active_version_tag and active_version_id
         raw_active = (
             self.active_version_tag
             if self.active_version_tag is not None

@@ -68,6 +68,9 @@ class TransferPackage(AggregateRoot):
         max_length: int = 20000,
         previous_accepted_package_id: str | None = None,
         created_at: datetime | None = None,
+        ai_improvement_suggestions: Iterable[str] = (),
+        status: TransferPackageStatus | str = TransferPackageStatus.DRAFT,
+        judge_score: JudgeScore | None = None,
     ) -> None:
         if not isinstance(package_id, str) or not package_id.strip():
             raise DomainValidationError("TransferPackage.package_id cannot be empty.")
@@ -124,8 +127,15 @@ class TransferPackage(AggregateRoot):
         self._reporting_phase = reporting_phase.strip()
         self._payload_sections = MappingProxyType(dict(payload_sections))
         self._source_references = refs
-        self._status = TransferPackageStatus.DRAFT
-        self._judge_score: JudgeScore | None = None
+        self._ai_improvement_suggestions = tuple(
+            s.strip() for s in ai_improvement_suggestions if isinstance(s, str) and s.strip()
+        )
+        self._status = (
+            status
+            if isinstance(status, TransferPackageStatus)
+            else TransferPackageStatus(str(status))
+        )
+        self._judge_score: JudgeScore | None = judge_score
         self._previous_accepted_package_id = previous_accepted_package_id
         self._created_at = created_at or utc_now()
 
@@ -164,6 +174,10 @@ class TransferPackage(AggregateRoot):
     @property
     def source_references(self) -> tuple[str, ...]:
         return self._source_references
+
+    @property
+    def ai_improvement_suggestions(self) -> tuple[str, ...]:
+        return self._ai_improvement_suggestions
 
     @property
     def status(self) -> TransferPackageStatus:

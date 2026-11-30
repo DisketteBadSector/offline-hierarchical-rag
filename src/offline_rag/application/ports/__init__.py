@@ -145,7 +145,10 @@ class DocumentStoragePort(ABC):
 
     @abstractmethod
     def exists(self, document_key: str) -> bool:
-        """Return True if the document exists in storage."""
+        pass
+
+    def delete_document(self, document_key: str) -> None:
+        return None
 
 
 class CSVTransferExporterPort(ABC):

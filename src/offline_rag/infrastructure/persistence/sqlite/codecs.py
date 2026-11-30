@@ -8,7 +8,6 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from offline_rag.domain.evaluation import JudgeRubric, JudgeScore, JudgeThreshold, RubricCriterion
-from offline_rag.domain.issue import SubIssue
 from offline_rag.domain.knowledge import (
     DocumentFormat,
     KnowledgeChunk,
@@ -27,7 +26,6 @@ from offline_rag.domain.shared.value_objects import (
     LayerIndex,
     MetadataRecord,
     NodeIdentifier,
-    ProgressPercentage,
     TransferDetailLevel,
     VersionTag,
 )
@@ -42,8 +40,12 @@ def pack_vector(vec: Sequence[float]) -> tuple[bytes, float]:
 
 
 def unpack_vector(blob: bytes, dim: int) -> tuple[float, ...]:
+    if dim <= 0 or not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != dim * 4:
+        raise DomainValidationError(
+            f"Invalid vector blob byte length: expected {dim * 4} bytes for dim={dim}, got {len(blob) if isinstance(blob, (bytes, bytearray, memoryview)) else 'non-bytes'}."
+        )
     arr = np.frombuffer(blob, dtype="<f4", count=dim)
-    return tuple(round(float(v), 6) for v in arr)
+    return tuple(arr.astype(np.float64).tolist())
 
 
 def encode_version_tag(vt: VersionTag) -> dict[str, Any]:
@@ -146,38 +148,6 @@ def decode_source_ref(raw_json: str) -> SourceReference:
     )
 
 
-def encode_chunk(chunk: KnowledgeChunk) -> str:
-    return json.dumps(
-        {
-            "chunk_id": chunk.chunk_id,
-            "source_item_id": chunk.source_item_id,
-            "version": encode_version_tag(chunk.version_tag),
-            "sequence_index": chunk.sequence_index,
-            "text": chunk.text,
-            "inherited_metadata_json": encode_metadata(chunk.inherited_metadata),
-            "source_reference_json": encode_source_ref(chunk.source_reference),
-            "context_boundary_start": chunk.context_boundary_start,
-            "context_boundary_end": chunk.context_boundary_end,
-        },
-        ensure_ascii=False,
-    )
-
-
-def decode_chunk(raw_json: str) -> KnowledgeChunk:
-    d = json.loads(raw_json)
-    return KnowledgeChunk(
-        chunk_id=d["chunk_id"],
-        source_item_id=d["source_item_id"],
-        version_tag=decode_version_tag(d["version"]),
-        sequence_index=int(d["sequence_index"]),
-        text=d["text"],
-        inherited_metadata=decode_metadata(d["inherited_metadata_json"]),
-        source_reference=decode_source_ref(d["source_reference_json"]),
-        context_boundary_start=int(d["context_boundary_start"]),
-        context_boundary_end=int(d["context_boundary_end"]),
-    )
-
-
 def decode_chunk_row(row: sqlite3.Row | Mapping[str, Any]) -> KnowledgeChunk:
     return KnowledgeChunk(
         chunk_id=row["chunk_id"],
@@ -237,55 +207,6 @@ def decode_node_transfer(raw_json: str | None) -> NodeTransferConfig | None:
         extra_required_fields=tuple(d.get("extra_required_fields", ())),
         excluded_topics=tuple(d.get("excluded_topics", ())),
     )
-
-
-def encode_sub_issue(s: SubIssue) -> dict[str, Any]:
-    return {
-        "sub_issue_id": s.sub_issue_id,
-        "parent_issue_id": s.parent_issue_id,
-        "title": s.title,
-        "description": s.description,
-        "relative_order": s.relative_order,
-        "status": s.status.value,
-        "progress": s.progress.value,
-        "dependency_sub_issue_ids": list(s.dependency_sub_issue_ids),
-        "metadata_json": encode_metadata(getattr(s, "metadata"))
-        if getattr(s, "metadata", None) is not None
-        else None,
-        "linked_knowledge_ids": list(getattr(s, "linked_knowledge_ids", ())),
-        "candidate_executor_ids": list(getattr(s, "candidate_executor_ids", ())),
-        "proposed_solution": getattr(s, "proposed_solution", None),
-    }
-
-
-def decode_sub_issue(s: Mapping[str, Any]) -> SubIssue:
-    kwargs: dict[str, Any] = {
-        "sub_issue_id": s["sub_issue_id"],
-        "parent_issue_id": s["parent_issue_id"],
-        "title": s["title"],
-        "description": s["description"],
-        "relative_order": int(s["relative_order"]),
-        "status": s["status"],
-        "progress": ProgressPercentage(float(s["progress"])),
-        "dependency_sub_issue_ids": tuple(s.get("dependency_sub_issue_ids", ())),
-    }
-    if s.get("metadata_json") is not None:
-        kwargs["metadata"] = decode_metadata(s["metadata_json"])
-    if s.get("linked_knowledge_ids"):
-        kwargs["linked_knowledge_ids"] = tuple(s["linked_knowledge_ids"])
-    if s.get("candidate_executor_ids"):
-        kwargs["candidate_executor_ids"] = tuple(s["candidate_executor_ids"])
-    if s.get("proposed_solution") is not None:
-        kwargs["proposed_solution"] = s["proposed_solution"]
-    return SubIssue(**kwargs)
-
-
-def encode_sub_issues(sub_issues: Sequence[SubIssue]) -> str:
-    return json.dumps([encode_sub_issue(s) for s in sub_issues], ensure_ascii=False)
-
-
-def decode_sub_issues(raw_json: str) -> tuple[SubIssue, ...]:
-    return tuple(decode_sub_issue(s) for s in json.loads(raw_json))
 
 
 def encode_judge_score(score: JudgeScore | None) -> str | None:
@@ -415,4 +336,3 @@ def decode_prompt_history(raw_json: str) -> tuple[PromptHistoryEntry, ...]:
         )
         for h in items
     )
-

@@ -31,13 +31,6 @@ DEFAULT_FIXTURES = REPO_ROOT / "data" / "fixtures"
 DEFAULT_OUT = REPO_ROOT / "temp" / "phase7-report"
 
 
-def _unlink_sqlite_files(db_path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
-        candidate = Path(f"{db_path}{suffix}")
-        if candidate.exists():
-            candidate.unlink()
-
-
 def _meta(node_id: NodeIdentifier, domain: str) -> MetadataRecord:
     v1 = VersionTag.initial()
     return MetadataRecord(
@@ -59,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--db", type=Path, default=None)
+    parser.add_argument("--reset-db", action="store_true")
     parser.add_argument("--in-memory", action="store_true")
     args = parser.parse_args(argv)
 
@@ -69,8 +63,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.in_memory:
         uow: Any = FixtureConfigLoader.bootstrap_in_memory_uow(args.fixtures)
     else:
-        _unlink_sqlite_files(db_path)
-        uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, args.fixtures)
+        uow = FixtureConfigLoader.bootstrap_sqlite_uow(
+            db_path, args.fixtures, reset=args.reset_db or (args.db is None)
+        )
 
     try:
         canned = json.dumps(

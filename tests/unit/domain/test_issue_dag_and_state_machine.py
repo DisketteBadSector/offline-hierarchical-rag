@@ -156,6 +156,15 @@ def test_guarded_issue_state_machine_and_archived_reopen() -> None:
     issue.reopen()
     assert issue.status == IssueStatus.ANALYZING
 
+    sub = issue.sub_issues[0]
+    sub.update_status_and_progress(ProgressPercentage(60.0), status="in_progress")  # type: ignore[arg-type]
+    assert sub.status == IssueStatus.IN_PROGRESS
+    with pytest.raises(Exception):
+        sub.update_status_and_progress(ProgressPercentage(60.0), status="not_a_status")  # type: ignore[arg-type]
+    sub.update_status_and_progress(ProgressPercentage(100.0), status=IssueStatus.ARCHIVED)
+    with pytest.raises(InvariantViolationError):
+        sub.update_status_and_progress(ProgressPercentage(50.0), status=IssueStatus.IN_PROGRESS)
+
 
 def test_hybrid_issue_similarity_matcher_classifies_duplicates_and_suggests_priority() -> None:
     emb = DeterministicMockEmbeddingAdapter(dimension=64)

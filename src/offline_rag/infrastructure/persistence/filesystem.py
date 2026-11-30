@@ -37,6 +37,7 @@ class LocalFilesystemDocumentStorage(DocumentStoragePort):
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_name, target)
         except BaseException:
             if os.path.exists(tmp_name):
@@ -72,6 +73,16 @@ class LocalFilesystemDocumentStorage(DocumentStoragePort):
         except DomainValidationError:
             return False
         return target.is_file()
+
+    def delete_document(self, document_key: str) -> None:
+        try:
+            target = self._resolve_safe_path(document_key)
+        except DomainValidationError:
+            return
+        sha256_path = target.with_suffix(target.suffix + ".sha256")
+        for p in (target, sha256_path):
+            if p.is_file():
+                p.unlink()
 
 
 __all__ = ["LocalFilesystemDocumentStorage"]

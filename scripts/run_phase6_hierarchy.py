@@ -119,7 +119,6 @@ def run_workflow_simulations(svc: HierarchyApplicationService) -> list[dict[str,
     """Simulate Phase 6 node registration, profile update, and LEAF boundary transition."""
     simulations: list[dict[str, Any]] = []
 
-    # 1. Transition N-300 (childless INTERMEDIATE node) to terminal LEAF boundary
     updated_n300 = svc.update_node(
         NodeIdentifier("N-300"),
         name="تیم پروژه پ (نهایی‌شده)",
@@ -141,7 +140,6 @@ def run_workflow_simulations(svc: HierarchyApplicationService) -> list[dict[str,
         }
     )
 
-    # 2. Register a new specialized unit N-205 under N-100 at Layer 2
     new_node = svc.register_node(
         Node(
             node_id=NodeIdentifier("N-205"),
@@ -344,13 +342,6 @@ def write_rules_csv(path: Path, evidence: list[dict[str, Any]]) -> None:
             )
 
 
-def _unlink_sqlite_files(db_path: Path) -> None:
-    for suffix in ("", "-wal", "-shm"):
-        candidate = Path(f"{db_path}{suffix}")
-        if candidate.exists():
-            candidate.unlink()
-
-
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -359,6 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--db", type=Path, default=None, help="SQLite database path (default: <out>/offline_rag.db).")
+    parser.add_argument("--reset-db", action="store_true", help="Reset SQLite database before running.")
     parser.add_argument("--in-memory", action="store_true", help="Use in-memory persistence instead of SQLite.")
     args = parser.parse_args(argv)
 
@@ -369,8 +361,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.in_memory:
         uow: Any = FixtureConfigLoader.bootstrap_in_memory_uow(args.fixtures)
     else:
-        _unlink_sqlite_files(db_path)
-        uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, args.fixtures)
+        uow = FixtureConfigLoader.bootstrap_sqlite_uow(
+            db_path, args.fixtures, reset=args.reset_db or (args.db is None)
+        )
     try:
         svc = HierarchyApplicationService(uow)
         layers = tuple(uow.layers.list_layers())
@@ -378,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
 
         layer_rows, node_rows = inspect_layers_and_nodes(svc, layers)
         _print_header(
-            f"[1] LAYER REGISTRY — {len(layer_rows)} layers / {len(node_rows)} initial nodes"
+            f"[1] LAYER REGISTRY - {len(layer_rows)} layers / {len(node_rows)} initial nodes"
         )
         for lrow in layer_rows:
             print(
@@ -405,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_header("[4] HIERARCHY INVARIANT EVIDENCE (R-01 .. R-08)")
         for row in evidence:
             mark = "✓" if row["passed"] else "✗"
-            print(f"  {mark} {row['rule_id']} — {row['actual'][:68]}")
+            print(f"  {mark} {row['rule_id']}: {row['actual'][:68]}")
 
         json_path = args.out / "phase6-report.json"
         nodes_csv = args.out / "phase6-nodes-ledger.csv"

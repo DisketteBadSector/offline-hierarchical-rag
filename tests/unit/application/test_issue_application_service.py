@@ -167,3 +167,71 @@ def test_issue_application_service_handles_plain_string_sub_issues_and_unparseab
     )
     dec_fb = svc_broken.decompose_issue_with_llm("ISS-FALLBACK")
     assert len(dec_fb.sub_issues) >= 2
+
+
+def test_create_issue_with_analysis_embeds_existing_issues_only_once() -> None:
+    uow = FixtureConfigLoader.bootstrap_in_memory_uow(FIXTURES_DIR)
+    base_emb = DeterministicMockEmbeddingAdapter(dimension=32)
+    batch_calls = 0
+
+    class _CountingEmb(DeterministicMockEmbeddingAdapter):
+        def embed_batch(self, texts):  # type: ignore[no-untyped-def]
+            nonlocal batch_calls
+            batch_calls += 1
+            return base_emb.embed_batch(texts)
+
+    svc = IssueApplicationService(uow=uow, embedding_port=_CountingEmb(dimension=32))
+    svc.create_issue_with_analysis(
+        issue_id="ISS-CNT-1",
+        node_id=NodeIdentifier("N-300"),
+        title="مسئله اول برای شمارش",
+        description="شرح اول",
+        metadata=_meta("N-300"),
+    )
+    batch_calls = 0
+    svc.create_issue_with_analysis(
+        issue_id="ISS-CNT-2",
+        node_id=NodeIdentifier("N-300"),
+        title="مسئله دوم متفاوت برای شمارش",
+        description="شرح دوم",
+        metadata=_meta("N-300"),
+    )
+    assert batch_calls == 1
+
+
+def test_decompose_issue_with_llm_breaks_cyclic_llm_dependencies_cleanly() -> None:
+    uow = FixtureConfigLoader.bootstrap_in_memory_uow(FIXTURES_DIR)
+    cyclic_json = json.dumps(
+        {
+            "parent_issue_summary": "چرخه وابستگی مدل کوچک",
+            "sub_issues": [
+                {
+                    "title": "گام اول",
+                    "description": "وابسته اشتباه به گام دوم",
+                    "relative_order": 1,
+                    "dependencies": [2],
+                },
+                {
+                    "title": "گام دوم",
+                    "description": "وابسته به گام اول",
+                    "relative_order": 2,
+                    "dependencies": [1],
+                },
+            ],
+        },
+        ensure_ascii=False,
+    )
+    svc = IssueApplicationService(
+        uow=uow,
+        llm_port=DeterministicMockLLMAdapter(canned_response=cyclic_json),
+    )
+    svc.create_issue_with_analysis(
+        issue_id="ISS-CYC-LLM",
+        node_id=NodeIdentifier("N-300"),
+        title="مسئله با خروجی چرخه‌ای مدل",
+        description="شرح اول؛ شرح دوم.",
+        metadata=_meta("N-300"),
+    )
+    decomposed = svc.decompose_issue_with_llm("ISS-CYC-LLM")
+    assert len(decomposed.sub_issues) == 2
+    assert decomposed.validate_sub_issue_dag()

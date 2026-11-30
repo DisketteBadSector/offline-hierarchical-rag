@@ -582,3 +582,760 @@ def test_local_filesystem_document_storage_atomic_write_traversal_and_sha256(tmp
     saved_path.write_bytes(b"corrupted-bytes")
     with pytest.raises(DomainValidationError, match="SHA-256"):
         storage.load_document("N-200/doc1@v1.pdf")
+
+
+def test_sqlite_migration_checksum_tamper_extensibility_and_failed_open_closes_handle(
+    tmp_path: Path,
+) -> None:
+    from offline_rag.infrastructure.persistence.sqlite.migrations import (
+        MIGRATIONS,
+        MigrationSpec,
+        apply_migrations,
+    )
+
+    db_path = tmp_path / "mig_guard.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    try:
+        ext_mig = MigrationSpec(
+            version=2,
+            name="002_phase16_extensibility_probe",
+            statements=(
+                "CREATE TABLE IF NOT EXISTS phase16_audit_notes (note_id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+            ),
+        )
+        apply_migrations(uow.connection, migrations=(*MIGRATIONS, ext_mig))
+        assert uow.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        uow.connection.execute(
+            "UPDATE schema_migrations SET checksum = 'tampered_checksum' WHERE version = 1"
+        )
+    finally:
+        uow.close()
+
+    with pytest.raises(DomainValidationError, match="checksum"):
+        SqliteUnitOfWork(db_path)
+
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            p.unlink()
+
+
+def test_sqlite_uow_uncommitted_exit_rollback_and_nested_savepoints(tmp_path: Path) -> None:
+    db_path = tmp_path / "uow_savepoint.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    try:
+        v1 = VersionTag.initial()
+        meta = MetadataRecord(
+            domain="پژوهش",
+            node_id=NodeIdentifier("N-200"),
+            document_type="issue",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        with uow:
+            uow.issues.save(
+                Issue(
+                    issue_id="ISS-UNCOMMITTED",
+                    node_id=NodeIdentifier("N-200"),
+                    title="بدون کامیت",
+                    description="خروج عادی بدون فراخوانی commit",
+                    metadata=meta,
+                )
+            )
+        assert not uow.connection.in_transaction
+        assert uow.issues.get_by_id("ISS-UNCOMMITTED") is None
+
+        with uow:
+            uow.issues.save(
+                Issue(
+                    issue_id="ISS-OUTER",
+                    node_id=NodeIdentifier("N-200"),
+                    title="تراکنش بیرونی",
+                    description="باید بماند",
+                    metadata=meta,
+                )
+            )
+            with pytest.raises(RuntimeError, match="inner_fail"):
+                with uow:
+                    uow.issues.save(
+                        Issue(
+                            issue_id="ISS-INNER-ABORT",
+                            node_id=NodeIdentifier("N-200"),
+                            title="تراکنش درونی ناموفق",
+                            description="باید به سیوپوینت برگردد",
+                            metadata=meta,
+                        )
+                    )
+                    raise RuntimeError("inner_fail")
+            uow.commit()
+
+        assert uow.issues.get_by_id("ISS-OUTER") is not None
+        assert uow.issues.get_by_id("ISS-INNER-ABORT") is None
+
+        with pytest.raises(RuntimeError, match="outer_fail"):
+            with uow:
+                with uow:
+                    uow.issues.save(
+                        Issue(
+                            issue_id="ISS-INNER-COMMITTED",
+                            node_id=NodeIdentifier("N-200"),
+                            title="کامیت درونی",
+                            description="در صورت شکست بیرونی باید برگردد",
+                            metadata=meta,
+                        )
+                    )
+                    uow.commit()
+                raise RuntimeError("outer_fail")
+
+        assert uow.issues.get_by_id("ISS-INNER-COMMITTED") is None
+    finally:
+        uow.close()
+
+
+def test_sqlite_vector_and_fts_auto_purge_on_supersede_and_cascade_delete(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "sync_vec.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    emb = DeterministicMockEmbeddingAdapter(dimension=32)
+    try:
+        cols = {
+            r["name"]
+            for r in uow.connection.execute("PRAGMA table_info(chunk_vectors)").fetchall()
+        }
+        assert "chunk_json" not in cols
+
+        v1 = VersionTag.initial()
+        meta = MetadataRecord(
+            domain="دانش",
+            node_id=NodeIdentifier("N-200"),
+            document_type="docx",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        c1 = KnowledgeChunk(
+            chunk_id="K-SYNC:v1:chk-0000",
+            source_item_id="K-SYNC",
+            version_tag=v1,
+            sequence_index=0,
+            text="محتوای قدیمی نسخه اول کلیدواژه یکتا",
+            inherited_metadata=meta,
+            source_reference=SourceReference("K-SYNC", "v1", DocumentFormat.DOCX),
+        )
+        item = KnowledgeItem(
+            item_id="K-SYNC",
+            title="همگام‌سازی بردار",
+            scope=KnowledgeScope(owner_node_id=NodeIdentifier("N-200")),
+            metadata=meta,
+            initial_content_hash="h-v1",
+            initial_chunks=(c1,),
+        )
+        with uow:
+            uow.knowledge.save(item)
+            uow.vector_index.index_chunk(c1, emb.embed_text(c1.text))
+            uow.commit()
+
+        v2 = v1.next_version()
+        c2 = c1.with_version(v2, text="محتوای کاملا جدید نسخه دوم")
+        item.add_version(content_hash="h-v2", change_reason="ارتقا", chunks=(c2,))
+        with uow:
+            uow.knowledge.save(item)
+            uow.commit()
+
+        q_old = RetrievalQuery(
+            raw_text="محتوای قدیمی نسخه اول کلیدواژه یکتا",
+            requesting_node_id=NodeIdentifier("N-200"),
+            min_similarity=SimilarityScore(0.0),
+        )
+        assert uow.vector_index.search(q_old, emb.embed_text(q_old.normalized_text)) == ()
+        assert uow.vector_index.lexical_search(q_old) == ()
+
+        with uow:
+            uow.vector_index.index_chunk(c2, emb.embed_text(c2.text))
+            uow.commit()
+
+        with uow:
+            uow.connection.execute("DELETE FROM knowledge_items WHERE item_id = 'K-SYNC'")
+            uow.commit()
+
+        vec_cnt = uow.connection.execute(
+            "SELECT COUNT(*) FROM chunk_vectors WHERE item_id = 'K-SYNC'"
+        ).fetchone()[0]
+        fts_cnt = uow.connection.execute(
+            "SELECT COUNT(*) FROM knowledge_chunks_fts WHERE item_id = 'K-SYNC'"
+        ).fetchone()[0]
+        assert vec_cnt == 0
+        assert fts_cnt == 0
+    finally:
+        uow.close()
+
+
+def test_sqlite_lexical_search_filters_confidentiality_and_domain_in_sql_before_limit(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "fts_prefilter.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    emb = DeterministicMockEmbeddingAdapter(dimension=32)
+    try:
+        v1 = VersionTag.initial()
+        with uow:
+            for idx in range(10):
+                meta_r = MetadataRecord(
+                    domain="امنیت",
+                    node_id=NodeIdentifier("N-200"),
+                    document_type="pdf",
+                    confidentiality="restricted",
+                    initial_version_tag=v1,
+                    active_version_tag=v1,
+                )
+                cid = f"K-REST-{idx}:v1:chk-0000"
+                chk = KnowledgeChunk(
+                    chunk_id=cid,
+                    source_item_id=f"K-REST-{idx}",
+                    version_tag=v1,
+                    sequence_index=0,
+                    text="الگوریتم بازیابی هیبرید الگوریتم بازیابی هیبرید الگوریتم بازیابی",
+                    inherited_metadata=meta_r,
+                    source_reference=SourceReference(f"K-REST-{idx}", "v1", DocumentFormat.PDF),
+                )
+                uow.knowledge.save(
+                    KnowledgeItem(
+                        item_id=f"K-REST-{idx}",
+                        title=f"محدود {idx}",
+                        scope=KnowledgeScope(
+                            owner_node_id=NodeIdentifier("N-200"), confidentiality="restricted"
+                        ),
+                        metadata=meta_r,
+                        initial_content_hash=f"hr-{idx}",
+                        initial_chunks=(chk,),
+                    )
+                )
+                uow.vector_index.index_chunk(chk, emb.embed_text(chk.text))
+
+            meta_pub = MetadataRecord(
+                domain="عمومی",
+                node_id=NodeIdentifier("N-200"),
+                document_type="pdf",
+                confidentiality="public",
+                initial_version_tag=v1,
+                active_version_tag=v1,
+            )
+            chk_pub = KnowledgeChunk(
+                chunk_id="K-PUB:v1:chk-0000",
+                source_item_id="K-PUB",
+                version_tag=v1,
+                sequence_index=0,
+                text="الگوریتم بازیابی در مستندات عمومی سازمان",
+                inherited_metadata=meta_pub,
+                source_reference=SourceReference("K-PUB", "v1", DocumentFormat.PDF),
+            )
+            uow.knowledge.save(
+                KnowledgeItem(
+                    item_id="K-PUB",
+                    title="عمومی",
+                    scope=KnowledgeScope(
+                        owner_node_id=NodeIdentifier("N-200"), confidentiality="public"
+                    ),
+                    metadata=meta_pub,
+                    initial_content_hash="hp-1",
+                    initial_chunks=(chk_pub,),
+                )
+            )
+            uow.vector_index.index_chunk(chk_pub, emb.embed_text(chk_pub.text))
+            uow.commit()
+
+        q = RetrievalQuery(
+            raw_text="الگوریتم بازیابی",
+            requesting_node_id=NodeIdentifier("N-200"),
+            top_k=2,
+            max_confidentiality="public",
+            domain_filter="عمومی",
+            min_similarity=SimilarityScore(0.05),
+        )
+        hits = uow.vector_index.lexical_search(q)
+        assert [h.chunk.source_item_id for h in hits] == ["K-PUB"]
+    finally:
+        uow.close()
+
+
+def test_reingestion_preserves_history_logs_audit_tables_and_cleans_orphan_vault_file(
+    tmp_path: Path,
+) -> None:
+    from offline_rag.application.services import (
+        KnowledgeDeduplicationService,
+        TransferApplicationService,
+    )
+
+    db_path = tmp_path / "ingest_audit.db"
+    vault_dir = tmp_path / "vault"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    emb = DeterministicMockEmbeddingAdapter(dimension=32)
+    storage = LocalFilesystemDocumentStorage(vault_dir)
+    dedup = KnowledgeDeduplicationService(uow, emb, vector_index=uow.vector_index)
+    ingestion = DocumentIngestionService(
+        uow=uow,
+        document_storage=storage,
+        vector_index=uow.vector_index,
+        embedding_port=emb,
+        deduplication_service=dedup,
+    )
+    sample_pdf = SAMPLES_DIR / "pdf" / "versioning-and-confidentiality-policy.pdf"
+    sample_docx = SAMPLES_DIR / "docx" / "strategic-quarterly-report.docx"
+    try:
+        v1 = VersionTag.initial()
+        meta = MetadataRecord(
+            domain="حکمرانی دانش",
+            node_id=NodeIdentifier("N-200"),
+            document_type="pdf",
+            confidentiality="internal",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        ingestion.ingest_file(
+            file_path=sample_pdf,
+            owner_node_id=NodeIdentifier("N-200"),
+            metadata=meta,
+            document_id="DOC-HIST",
+            deduplication_policy="warn",
+        )
+        ingestion.ingest_file(
+            file_path=sample_docx,
+            owner_node_id=NodeIdentifier("N-200"),
+            metadata=meta,
+            document_id="DOC-HIST",
+            deduplication_policy="warn",
+        )
+        loaded = uow.knowledge.get_by_id("DOC-HIST")
+        assert loaded is not None
+        assert len(loaded.versions) == 2
+        assert loaded.get_version("v1") is not None
+        assert loaded.active_version.version_tag.tag == "v2"
+
+        art_cnt = uow.connection.execute("SELECT COUNT(*) FROM file_artifacts").fetchone()[0]
+        dup_cnt = uow.connection.execute("SELECT COUNT(*) FROM duplicate_detections").fetchone()[0]
+        assert art_cnt == 2
+        assert dup_cnt == 2
+
+        bad_ingest = DocumentIngestionService(
+            uow=uow,
+            document_storage=storage,
+            vector_index=uow.vector_index,
+            embedding_port=emb,
+        )
+        orig_save = uow.knowledge.save
+        uow.knowledge.save = lambda _it: (_ for _ in ()).throw(RuntimeError("db_save_failed"))  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="db_save_failed"):
+                bad_ingest.ingest_file(
+                    file_path=sample_pdf,
+                    owner_node_id=NodeIdentifier("N-200"),
+                    metadata=meta,
+                    document_id="DOC-ORPHAN",
+                )
+        finally:
+            uow.knowledge.save = orig_save  # type: ignore[method-assign]
+
+        assert not storage.exists("N-200/DOC-ORPHAN@v1.pdf")
+
+        rule_1 = uow.layers.get_transfer_rule(LayerIndex(1))
+        assert rule_1 is not None
+        tsvc = TransferApplicationService(uow=uow)
+        tsvc.prepare_and_judge_package(
+            package_id="PKG-LOG-1",
+            source_node_id=NodeIdentifier("N-200"),
+            reporting_phase="p8",
+            payload_sections={f: "ok" for f in rule_1.required_fields},
+            source_references=("DOC-HIST@v2#p1:c0",),
+            criterion_scores={
+                "source_faithfulness": 5.0,
+                "completeness": 4.0,
+                "detail_level_fit": 3.0,
+                "uncertainty_handling": 3.0,
+                "clarity_and_structure": 2.0,
+                "source_citability": 2.0,
+                "no_unsupported_claims": 1.0,
+            },
+            judge_explanation="ok",
+        )
+        tsvc.request_latest_deliverable_package(NodeIdentifier("N-200"))
+        del_cnt = uow.connection.execute(
+            "SELECT COUNT(*) FROM transfer_delivery_logs WHERE delivered_package_id = 'PKG-LOG-1'"
+        ).fetchone()[0]
+        assert del_cnt == 1
+    finally:
+        uow.close()
+
+
+def test_sqlite_sql_injection_guard_fk_completeness_upsert_fidelity_and_vector_codec(
+    tmp_path: Path,
+) -> None:
+    from offline_rag.infrastructure.models import LocalhostOpenAICompatLLMAdapter
+    from offline_rag.infrastructure.persistence.sqlite.codecs import pack_vector, unpack_vector
+
+    blob, _ = pack_vector([0.12345679, -0.87654321])
+    unpacked = unpack_vector(blob, 2)
+    assert abs(unpacked[0] - 0.12345679) < 1e-7
+    with pytest.raises(DomainValidationError):
+        unpack_vector(b"\x00\x01", 2)
+
+    llm_adapter = LocalhostOpenAICompatLLMAdapter("http://127.0.0.1:1235/v1")
+    assert getattr(llm_adapter, "_session").trust_env is False
+
+    db_path = tmp_path / "fidelity.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    try:
+        with pytest.raises(DomainValidationError):
+            uow.record_operational_row(
+                "projects",
+                {"project_id": "P1", "name) VALUES ('x'); DROP TABLE nodes--": "bad"},
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            with uow:
+                uow.rfps.save_rfp(
+                    RFP(
+                        rfp_id="RFP-BAD-FK",
+                        node_id=NodeIdentifier("N-200"),
+                        origin_issue_id="ISS-DOES-NOT-EXIST",
+                        title="اعلام نیاز",
+                        problem_statement="شرح",
+                        scope="دامنه",
+                        technical_requirements=("نیاز",),
+                        expected_deliverables=("خروجی",),
+                        evaluation_criteria=("معیار",),
+                        constraints=("آفلاین",),
+                        required_expertise=("پایتون",),
+                    )
+                )
+                uow.commit()
+
+        v_custom = VersionTag(sequence_number=4, tag="rel-alpha")
+        meta = MetadataRecord(
+            domain="پژوهش",
+            node_id=NodeIdentifier("N-200"),
+            document_type="issue",
+            initial_version_tag=VersionTag.initial(),
+            active_version_tag=VersionTag.initial(),
+        )
+        with uow:
+            uow.issues.save(
+                Issue(
+                    issue_id="ISS-FK-OK",
+                    node_id=NodeIdentifier("N-200"),
+                    title="مسئله معتبر",
+                    description="شرح",
+                    metadata=meta,
+                )
+            )
+            uow.ike.save(
+                IKERelationship(
+                    relationship_id="IKE-SEQ4",
+                    node_id=NodeIdentifier("N-200"),
+                    relationship_type=IKERelationshipType.ISSUE_LACKS_KNOWLEDGE,
+                    source_entity_id="ISS-FK-OK",
+                    target_entity_id="GAP-X",
+                    confidence=SimilarityScore(0.8),
+                    created_in_version=v_custom,
+                    evidence_reference="DOC@v1:c0",
+                )
+            )
+            uow.rfps.save_rfp(
+                RFP(
+                    rfp_id="RFP-OK",
+                    node_id=NodeIdentifier("N-200"),
+                    origin_issue_id="ISS-FK-OK",
+                    title="اعلام نیاز",
+                    problem_statement="شرح",
+                    scope="دامنه",
+                    technical_requirements=("نیاز",),
+                    expected_deliverables=("خروجی",),
+                    evaluation_criteria=("معیار",),
+                    constraints=("آفلاین",),
+                    required_expertise=("پایتون",),
+                )
+            )
+            uow.rfps.save_proposal(
+                Proposal(
+                    proposal_id="PROP-UPD",
+                    rfp_id="RFP-OK",
+                    proposer_name="تیم اول",
+                    proposed_methodology="روش قدیم",
+                    technical_summary="خلاصه قدیم",
+                    meets_mandatory_requirements=True,
+                )
+            )
+            uow.rfps.save_proposal(
+                Proposal(
+                    proposal_id="PROP-UPD",
+                    rfp_id="RFP-OK",
+                    proposer_name="تیم اصلاح‌شده",
+                    proposed_methodology="روش جدید",
+                    technical_summary="خلاصه جدید",
+                    meets_mandatory_requirements=False,
+                    evaluation_score=77.5,
+                    status="evaluated",
+                )
+            )
+            uow.rfps.save_feedback_report(
+                FeedbackReport(
+                    feedback_id="FB-OLD",
+                    proposal_id="PROP-UPD",
+                    rfp_id="RFP-OK",
+                    strengths=("الف",),
+                    weaknesses=(),
+                    missing_requirements=(),
+                    technical_risks=(),
+                    suggested_score=70.0,
+                    recommendation=ProposalRecommendation.REVISE,
+                    criterion_references=("معیار",),
+                )
+            )
+            uow.rfps.save_feedback_report(
+                FeedbackReport(
+                    feedback_id="FB-NEW",
+                    proposal_id="PROP-UPD",
+                    rfp_id="RFP-OK",
+                    strengths=("ب",),
+                    weaknesses=(),
+                    missing_requirements=(),
+                    technical_risks=(),
+                    suggested_score=85.0,
+                    recommendation=ProposalRecommendation.SELECT,
+                    criterion_references=("معیار",),
+                )
+            )
+            uow.commit()
+
+        loaded_ike = uow.ike.get_by_id("IKE-SEQ4")
+        assert loaded_ike is not None
+        assert loaded_ike.created_in_version.sequence_number == 4
+        assert loaded_ike.created_in_version.tag == "rel-alpha"
+
+        loaded_prop = uow.rfps.get_proposal_by_id("PROP-UPD")
+        assert loaded_prop is not None
+        assert loaded_prop.proposer_name == "تیم اصلاح‌شده"
+        assert loaded_prop.proposed_methodology == "روش جدید"
+        assert loaded_prop.meets_mandatory_requirements is False
+
+        loaded_fb = uow.rfps.get_feedback_by_proposal("PROP-UPD")
+        assert loaded_fb is not None
+        assert loaded_fb.feedback_id == "FB-NEW"
+    finally:
+        uow.close()
+
+
+def test_sqlite_phase9_to_16_columns_subissue_upsert_and_knowledge_scope_enforcement(
+    tmp_path: Path,
+) -> None:
+    from offline_rag.domain.model_prompt import HardwareConstraints, ModelRole, OfflineModelSpec
+
+    db_path = tmp_path / "phase16_full.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    emb = DeterministicMockEmbeddingAdapter(dimension=32)
+    try:
+        uow.connection.execute(
+            """
+            CREATE TABLE sub_issue_links_probe (
+                sub_issue_id TEXT PRIMARY KEY REFERENCES sub_issues(sub_issue_id) ON DELETE CASCADE
+            )
+            """
+        )
+        v1 = VersionTag.initial()
+        meta200 = MetadataRecord(
+            domain="پژوهش",
+            node_id=NodeIdentifier("N-200"),
+            document_type="doc",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        iss = Issue(
+            issue_id="ISS-UPSERT",
+            node_id=NodeIdentifier("N-200"),
+            title="حفظ کلید زیرمسئله",
+            description="بدون حذف آبشاری",
+            metadata=meta200,
+            sub_issues=(
+                SubIssue(
+                    sub_issue_id="SUB-KEEP-1",
+                    parent_issue_id="ISS-UPSERT",
+                    title="گام ۱",
+                    description="شرح ۱",
+                    relative_order=1,
+                ),
+            ),
+        )
+        with uow:
+            uow.issues.save(iss)
+            uow.connection.execute(
+                "INSERT INTO sub_issue_links_probe (sub_issue_id) VALUES ('SUB-KEEP-1')"
+            )
+            uow.commit()
+
+        iss.sub_issues[0].update_status_and_progress(ProgressPercentage(50.0), status="in_progress")
+        with uow:
+            uow.issues.save(iss)
+            uow.commit()
+
+        probe_cnt = uow.connection.execute(
+            "SELECT COUNT(*) FROM sub_issue_links_probe WHERE sub_issue_id = 'SUB-KEEP-1'"
+        ).fetchone()[0]
+        assert probe_cnt == 1
+
+        chk_k = KnowledgeChunk(
+            chunk_id="K-RFP:v1:chk-0000",
+            source_item_id="K-RFP",
+            version_tag=v1,
+            sequence_index=0,
+            text="سند پیوست اعلام نیاز",
+            inherited_metadata=meta200,
+            source_reference=SourceReference("K-RFP", "v1", DocumentFormat.DOCX),
+        )
+        k_rfp = KnowledgeItem(
+            item_id="K-RFP",
+            title="دانش اعلام نیاز",
+            scope=KnowledgeScope(owner_node_id=NodeIdentifier("N-200")),
+            metadata=meta200,
+            initial_content_hash="h-rfp",
+            initial_chunks=(chk_k,),
+        )
+        ex = Executor(
+            executor_id="EX-META",
+            name="مجری ارشد",
+            node_id=NodeIdentifier("N-200"),
+            organizational_role="معمار داده",
+            expertise_domains=("SQLite",),
+            metadata={"clearance": "internal", "shift": "day"},
+        )
+        pkg = TransferPackage(
+            package_id="PKG-AI-SUG",
+            source_node_id=NodeIdentifier("N-200"),
+            target_parent_node_id=NodeIdentifier("N-100"),
+            target_layer_index=LayerIndex(1),
+            detail_level=TransferDetailLevel("managerial"),
+            version_tag=v1,
+            reporting_phase="phase11",
+            payload_sections={"project_status": "ok"},
+            source_references=("K-RFP@v1:c0",),
+            ai_improvement_suggestions=("افزودن خلاصه ریسک", "کاهش جزئیات کد"),
+        )
+        rfp = RFP(
+            rfp_id="RFP-EXT",
+            node_id=NodeIdentifier("N-200"),
+            origin_issue_id="ISS-UPSERT",
+            knowledge_item_id="K-RFP",
+            title="اعلام نیاز فاز ۱۳",
+            problem_statement="مسئله",
+            scope="دامنه",
+            technical_requirements=("نیاز ۱",),
+            expected_deliverables=("خروجی ۱",),
+            evaluation_criteria=("معیار ۱",),
+            constraints=("آفلاین",),
+            required_expertise=("پایتون",),
+            expected_documents=("معماری تفصیلی", "جدول زمان‌بندی"),
+        )
+        prop = Proposal(
+            proposal_id="PROP-EXT",
+            rfp_id="RFP-EXT",
+            proposer_name="پیشنهاددهنده",
+            proposed_methodology="روش",
+            technical_summary="خلاصه",
+        )
+        fb = FeedbackReport(
+            feedback_id="FB-EXT",
+            proposal_id="PROP-EXT",
+            rfp_id="RFP-EXT",
+            strengths=("دقت",),
+            weaknesses=("هزینه",),
+            missing_requirements=(),
+            technical_risks=(),
+            ambiguous_assumptions=("فرض سخت‌افزار نامشخص",),
+            clarifications_needed=("تعیین دقیق حافظه گرافیکی",),
+            suggested_score=84.0,
+            recommendation=ProposalRecommendation.REVISE,
+            criterion_references=("معیار ۱",),
+        )
+        mspec = OfflineModelSpec(
+            model_id="custom-eval-llm",
+            role=ModelRole.LLM,
+            provider_endpoint="http://127.0.0.1:1235/v1",
+            context_window=4096,
+            max_output_tokens=512,
+            temperature_default=0.1,
+            supported_tasks=("qa",),
+            hardware_constraints=HardwareConstraints(min_vram_gb=4.0, min_ram_gb=8.0),
+            evaluation_notes="میانگین وفاداری ۱۸.۷ از ۲۰ در فاز ۱۴",
+        )
+        with uow:
+            uow.knowledge.save(k_rfp)
+            uow.executors.save(ex)
+            uow.transfers.save(pkg)
+            uow.rfps.save_rfp(rfp)
+            uow.rfps.save_proposal(prop)
+            uow.rfps.save_feedback_report(fb)
+            uow.models.save(mspec)
+            uow.commit()
+
+        assert uow.executors.get_by_id("EX-META").metadata["clearance"] == "internal"  # type: ignore[union-attr]
+        assert uow.transfers.get_by_id("PKG-AI-SUG").ai_improvement_suggestions == (  # type: ignore[union-attr]
+            "افزودن خلاصه ریسک",
+            "کاهش جزئیات کد",
+        )
+        loaded_rfp = uow.rfps.get_rfp_by_id("RFP-EXT")
+        assert loaded_rfp is not None
+        assert loaded_rfp.knowledge_item_id == "K-RFP"
+        assert loaded_rfp.expected_documents == ("معماری تفصیلی", "جدول زمان‌بندی")
+        loaded_fb = uow.rfps.get_feedback_by_proposal("PROP-EXT")
+        assert loaded_fb is not None
+        assert loaded_fb.ambiguous_assumptions == ("فرض سخت‌افزار نامشخص",)
+        assert loaded_fb.clarifications_needed == ("تعیین دقیق حافظه گرافیکی",)
+        loaded_model = uow.models.get_by_id("custom-eval-llm")
+        assert loaded_model is not None
+        assert "۱۸.۷" in loaded_model.evaluation_notes
+
+        meta400 = MetadataRecord(
+            domain="آرشیو",
+            node_id=NodeIdentifier("N-400"),
+            document_type="pdf",
+            confidentiality="internal",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        chk_blocked = KnowledgeChunk(
+            chunk_id="K-NOUP:v1:chk-0000",
+            source_item_id="K-NOUP",
+            version_tag=v1,
+            sequence_index=0,
+            text="سند محلی لایه چهارم بدون اجازه انتقال به لایه بالاتر",
+            inherited_metadata=meta400,
+            source_reference=SourceReference("K-NOUP", "v1", DocumentFormat.PDF),
+        )
+        item_blocked = KnowledgeItem(
+            item_id="K-NOUP",
+            title="محدود به لایه ۴",
+            scope=KnowledgeScope(
+                owner_node_id=NodeIdentifier("N-400"),
+                confidentiality="internal",
+                allow_upward_transfer=False,
+                allowed_layer_indices=(LayerIndex(4),),
+            ),
+            metadata=meta400,
+            initial_content_hash="h-noup",
+            initial_chunks=(chk_blocked,),
+        )
+        with uow:
+            uow.knowledge.save(item_blocked)
+            uow.vector_index.index_chunk(chk_blocked, emb.embed_text(chk_blocked.text))
+            uow.commit()
+
+        q_layer2 = RetrievalQuery(
+            raw_text="سند محلی لایه چهارم بدون اجازه انتقال",
+            requesting_node_id=NodeIdentifier("N-200"),
+            min_similarity=SimilarityScore(0.0),
+        )
+        allowed_nodes = (NodeIdentifier("N-200"), NodeIdentifier("N-400"))
+        assert uow.vector_index.search(
+            q_layer2, emb.embed_text(q_layer2.normalized_text), allowed_node_ids=allowed_nodes
+        ) == ()
+        assert uow.vector_index.lexical_search(q_layer2, allowed_node_ids=allowed_nodes) == ()
+    finally:
+        uow.close()

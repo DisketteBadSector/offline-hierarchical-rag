@@ -43,6 +43,8 @@ class RFP(AggregateRoot):
         constraints: Iterable[str],
         required_expertise: Iterable[str],
         research_gaps: Iterable[str] = (),
+        knowledge_item_id: str | None = None,
+        expected_documents: Iterable[str] = (),
     ) -> None:
         for name, val in (
             ("rfp_id", rfp_id),
@@ -78,6 +80,14 @@ class RFP(AggregateRoot):
         )
         self._research_gaps = tuple(
             g.strip() for g in research_gaps if isinstance(g, str) and g.strip()
+        )
+        self._knowledge_item_id = (
+            knowledge_item_id.strip()
+            if isinstance(knowledge_item_id, str) and knowledge_item_id.strip()
+            else None
+        )
+        self._expected_documents = tuple(
+            d.strip() for d in expected_documents if isinstance(d, str) and d.strip()
         )
 
     @property
@@ -127,6 +137,14 @@ class RFP(AggregateRoot):
     @property
     def research_gaps(self) -> tuple[str, ...]:
         return self._research_gaps
+
+    @property
+    def knowledge_item_id(self) -> str | None:
+        return self._knowledge_item_id
+
+    @property
+    def expected_documents(self) -> tuple[str, ...]:
+        return self._expected_documents
 
 
 class Proposal(AggregateRoot):
@@ -220,6 +238,8 @@ class FeedbackReport(AggregateRoot):
         suggested_score: float,
         recommendation: ProposalRecommendation | str,
         criterion_references: Iterable[str],
+        ambiguous_assumptions: Iterable[str] = (),
+        clarifications_needed: Iterable[str] = (),
     ) -> None:
         for name, val in (
             ("feedback_id", feedback_id),
@@ -263,6 +283,12 @@ class FeedbackReport(AggregateRoot):
         self._technical_risks = tuple(
             r.strip() for r in technical_risks if isinstance(r, str) and r.strip()
         )
+        self._ambiguous_assumptions = tuple(
+            a.strip() for a in ambiguous_assumptions if isinstance(a, str) and a.strip()
+        )
+        self._clarifications_needed = tuple(
+            c.strip() for c in clarifications_needed if isinstance(c, str) and c.strip()
+        )
         self._suggested_score = round(float(suggested_score), 2)
         self._recommendation = rec
         self._criterion_references = refs
@@ -294,6 +320,14 @@ class FeedbackReport(AggregateRoot):
     @property
     def technical_risks(self) -> tuple[str, ...]:
         return self._technical_risks
+
+    @property
+    def ambiguous_assumptions(self) -> tuple[str, ...]:
+        return self._ambiguous_assumptions
+
+    @property
+    def clarifications_needed(self) -> tuple[str, ...]:
+        return self._clarifications_needed
 
     @property
     def suggested_score(self) -> float:

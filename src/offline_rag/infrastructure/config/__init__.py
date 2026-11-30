@@ -341,6 +341,7 @@ class FixtureConfigLoader:
                     source_name=str(m_item.get("sourceName", "")),
                     weights_format=str(m_item.get("format", "")),
                     local_weights_path=str(m_item.get("localWeightsPath", "")),
+                    evaluation_notes=str(m_item.get("evaluationNotes", "")),
                 )
             )
         return tuple(specs)
@@ -395,10 +396,23 @@ class FixtureConfigLoader:
         return uow
 
     @staticmethod
+    def unlink_sqlite_files(db_path: Path) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{db_path}{suffix}")
+            if candidate.exists():
+                candidate.unlink()
+
+    @staticmethod
     def bootstrap_sqlite_uow(
-        db_path: Path | str, fixtures_dir: Path, prompts_dir: Path | None = None
+        db_path: Path | str,
+        fixtures_dir: Path,
+        prompts_dir: Path | None = None,
+        *,
+        reset: bool = False,
     ) -> SqliteUnitOfWork:
         """Load layers.yaml, nodes.yaml, models.yaml, and data/prompts/*.yaml into a SqliteUnitOfWork."""
+        if reset and str(db_path) != ":memory:":
+            FixtureConfigLoader.unlink_sqlite_files(Path(db_path))
         uow = SqliteUnitOfWork(db_path)
         FixtureConfigLoader._seed_uow(uow, fixtures_dir, prompts_dir)
         return uow

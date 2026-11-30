@@ -148,7 +148,15 @@ class HybridRanker:
         return tuple(
             RetrievedChunk(
                 chunk=chunks_by_id[cid],
-                similarity=SimilarityScore(min(1.0, rrf_scores[cid] / max_possible)),
+                similarity=SimilarityScore(
+                    round(
+                        min(
+                            1.0,
+                            0.5 * (rrf_scores[cid] / max_possible) + 0.5 * best_raw_sim[cid],
+                        ),
+                        6,
+                    )
+                ),
             )
             for cid in ranked_ids
         )
@@ -171,13 +179,11 @@ class StructureAwareContextPacker:
 
     @staticmethod
     def format_chunk_block(chunk: KnowledgeChunk) -> str:
-        meta_parts = [chunk.citation_reference]
+        ref = f"[{chunk.citation_reference}]"
         if chunk.heading_path:
-            meta_parts.append(" > ".join(chunk.heading_path))
-        if chunk.page_number is not None:
-            meta_parts.append(f"p.{chunk.page_number}")
-        header = " | ".join(meta_parts)
-        return f"[{header}] {chunk.text}"
+            headings = " > ".join(chunk.heading_path)
+            return f"{ref} ({headings}) {chunk.text}"
+        return f"{ref} {chunk.text}"
 
     def pack(
         self,
@@ -236,7 +242,7 @@ class CitationFirewall:
         for raw_ref in raw_citations:
             if not isinstance(raw_ref, str):
                 continue
-            cleaned = raw_ref.strip()
+            cleaned = raw_ref.strip().strip("[]").strip()
             if cleaned in allowed_set and cleaned not in valid_refs:
                 valid_refs.append(cleaned)
 

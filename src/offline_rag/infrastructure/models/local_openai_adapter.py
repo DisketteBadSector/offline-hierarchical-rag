@@ -31,6 +31,12 @@ def validate_loopback_endpoint(endpoint_url: str) -> str:
     return cleaned
 
 
+def _build_offline_loopback_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 class LocalhostOpenAICompatLLMAdapter(LLMModelPort):
     def __init__(
         self,
@@ -43,6 +49,7 @@ class LocalhostOpenAICompatLLMAdapter(LLMModelPort):
         self._endpoint_url = validate_loopback_endpoint(endpoint_url)
         self._model_id = model_id.strip()
         self._timeout = float(timeout_seconds)
+        self._session = _build_offline_loopback_session()
 
     @property
     def endpoint_url(self) -> str:
@@ -59,7 +66,7 @@ class LocalhostOpenAICompatLLMAdapter(LLMModelPort):
         temperature: float = 0.0,
         max_tokens: int = 512,
     ) -> str:
-        resp = requests.post(
+        resp = self._session.post(
             f"{self._endpoint_url}/chat/completions",
             json={
                 "model": self._model_id,
@@ -71,7 +78,12 @@ class LocalhostOpenAICompatLLMAdapter(LLMModelPort):
                 "max_tokens": max_tokens,
             },
             timeout=self._timeout,
+            allow_redirects=False,
         )
+        if 300 <= resp.status_code < 400:
+            raise DomainValidationError(
+                f"Offline security violation: redirect ({resp.status_code}) from local endpoint is disallowed."
+            )
         resp.raise_for_status()
         data = resp.json()
         return str(data["choices"][0]["message"]["content"])
@@ -89,6 +101,7 @@ class LocalhostOpenAICompatEmbeddingAdapter(EmbeddingModelPort):
         self._endpoint_url = validate_loopback_endpoint(endpoint_url)
         self._model_id = model_id.strip()
         self._timeout = float(timeout_seconds)
+        self._session = _build_offline_loopback_session()
 
     @property
     def endpoint_url(self) -> str:
@@ -104,11 +117,16 @@ class LocalhostOpenAICompatEmbeddingAdapter(EmbeddingModelPort):
     def embed_batch(self, texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
         if not texts:
             return ()
-        resp = requests.post(
+        resp = self._session.post(
             f"{self._endpoint_url}/embeddings",
             json={"model": self._model_id, "input": list(texts)},
             timeout=self._timeout,
+            allow_redirects=False,
         )
+        if 300 <= resp.status_code < 400:
+            raise DomainValidationError(
+                f"Offline security violation: redirect ({resp.status_code}) from local endpoint is disallowed."
+            )
         resp.raise_for_status()
         payload = resp.json()
         ordered = sorted(payload["data"], key=lambda item: int(item["index"]))

@@ -112,6 +112,7 @@ class IssueApplicationService:
                 description=description,
                 existing_issues=existing_issues,
                 default_domain=metadata.domain,
+                precomputed_matches=matches,
             )
         finally:
             if self._runtime is not None and self._embedding is not None and existing_issues:
@@ -221,7 +222,8 @@ class IssueApplicationService:
         }
         valid_ids = set(order_to_id.values())
 
-        sub_issues: list[SubIssue] = []
+        id_to_order = {v: k for k, v in order_to_id.items()}
+        raw_graph: list[tuple[int, str, str, list[str]]] = []
         for order, title, desc, raw_deps in staged:
             sub_id = order_to_id[order]
             resolved_deps: list[str] = []
@@ -236,19 +238,46 @@ class IssueApplicationService:
                         cand_dep = s_dep
                 if cand_dep in valid_ids and cand_dep != sub_id and cand_dep not in resolved_deps:
                     resolved_deps.append(cand_dep)
+            raw_graph.append((order, title, desc, resolved_deps))
 
-            sub_issues.append(
+        def _build_list(use_forward_only: bool) -> list[SubIssue]:
+            return [
                 SubIssue(
-                    sub_issue_id=sub_id,
+                    sub_issue_id=order_to_id[ord_val],
                     parent_issue_id=issue.issue_id,
-                    title=title,
-                    description=desc,
-                    relative_order=order,
-                    dependency_sub_issue_ids=tuple(resolved_deps),
+                    title=ttl,
+                    description=dsc,
+                    relative_order=ord_val,
+                    dependency_sub_issue_ids=tuple(
+                        dep for dep in deps if (not use_forward_only or id_to_order[dep] < ord_val)
+                    ),
                     metadata=issue.metadata,
                 )
+                for ord_val, ttl, dsc, deps in raw_graph
+            ]
+
+        candidates = _build_list(use_forward_only=False)
+        try:
+            probe = Issue(
+                issue_id=issue.issue_id,
+                node_id=issue.node_id,
+                title=issue.title,
+                description=issue.description,
+                metadata=issue.metadata,
+                sub_issues=candidates,
             )
-        return sub_issues
+            return list(probe.validate_sub_issue_dag())
+        except Exception:
+            safe = _build_list(use_forward_only=True)
+            probe_safe = Issue(
+                issue_id=issue.issue_id,
+                node_id=issue.node_id,
+                title=issue.title,
+                description=issue.description,
+                metadata=issue.metadata,
+                sub_issues=safe,
+            )
+            return list(probe_safe.validate_sub_issue_dag())
 
     def decompose_issue_with_llm(self, issue_id: str) -> Issue:
         issue = self._uow.issues.get_by_id(issue_id)

@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from dataclasses import dataclass
+from typing import Sequence
 
 from offline_rag.domain.shared.base import utc_now
+from offline_rag.domain.shared.errors import DomainValidationError
 from offline_rag.infrastructure.persistence.sqlite.schema import MIGRATION_001_STATEMENTS
 
 
@@ -37,7 +39,10 @@ def configure_connection_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA temp_store = MEMORY")
 
 
-def apply_migrations(conn: sqlite3.Connection) -> None:
+def apply_migrations(
+    conn: sqlite3.Connection,
+    migrations: Sequence[MigrationSpec] = MIGRATIONS,
+) -> None:
     configure_connection_pragmas(conn)
     conn.execute(
         """
@@ -55,9 +60,17 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         for r in conn.execute("SELECT version, checksum FROM schema_migrations").fetchall()
     }
 
-    for mig in MIGRATIONS:
-        if mig.version <= current_version and mig.version in applied:
-            continue
+    ordered = sorted(migrations, key=lambda m: m.version)
+    for mig in ordered:
+        if mig.version in applied:
+            if applied[mig.version] != mig.checksum:
+                raise DomainValidationError(
+                    f"Migration {mig.version} ({mig.name}) checksum mismatch: "
+                    f"database has {applied[mig.version]}, expected {mig.checksum}."
+                )
+            if mig.version <= current_version:
+                continue
+
         conn.execute("BEGIN IMMEDIATE")
         try:
             for stmt in mig.statements:
@@ -66,12 +79,21 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
                 """
                 INSERT INTO schema_migrations (version, name, checksum, applied_at)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT(version) DO NOTHING
+                ON CONFLICT(version) DO UPDATE SET
+                    name=excluded.name,
+                    checksum=excluded.checksum,
+                    applied_at=excluded.applied_at
                 """,
                 (mig.version, mig.name, mig.checksum, utc_now().isoformat()),
             )
-            conn.execute(f"PRAGMA user_version = {mig.version}")
+            conn.execute(f"PRAGMA user_version = {int(mig.version)}")
             conn.commit()
+        except sqlite3.OperationalError as exc:
+            if conn.in_transaction:
+                conn.rollback()
+            raise DomainValidationError(
+                f"Failed to apply migration {mig.version} ({mig.name}): {exc}"
+            ) from exc
         except BaseException:
             if conn.in_transaction:
                 conn.rollback()
