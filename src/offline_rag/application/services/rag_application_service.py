@@ -27,7 +27,7 @@ from offline_rag.domain.rag import (
 )
 from offline_rag.domain.shared.base import utc_now
 from offline_rag.domain.shared.errors import InvariantViolationError
-from offline_rag.domain.shared.value_objects import NodeIdentifier
+from offline_rag.domain.shared.value_objects import CONFIDENTIALITY_RANK, NodeIdentifier
 
 
 class RAGApplicationService:
@@ -69,6 +69,10 @@ class RAGApplicationService:
         allowed_nodes: tuple[NodeIdentifier, ...],
         retrieved_refs: tuple[str, ...],
         response: RAGResponse,
+        *,
+        model_id: str | None = None,
+        prompt_id: str | None = None,
+        prompt_version: str | None = None,
     ) -> None:
         recorder = getattr(self._uow, "record_operational_row", None)
         if recorder is None:
@@ -91,6 +95,9 @@ class RAGApplicationService:
                     "suggested_executor_ids_json": json.dumps(
                         list(response.suggested_executor_ids), ensure_ascii=False
                     ),
+                    "model_id": model_id,
+                    "prompt_id": prompt_id,
+                    "prompt_version": prompt_version,
                     "created_at": utc_now().isoformat(),
                 },
             )
@@ -99,42 +106,58 @@ class RAGApplicationService:
     def answer_query(self, query: RetrievalQuery) -> RAGResponse:
         hierarchy = HierarchyApplicationService(self._uow)
         allowed_nodes = hierarchy.resolve_readable_knowledge_node_ids(query.requesting_node_id)
+        req_node = self._uow.nodes.get_by_id(query.requesting_node_id)
+        eff_query = query
+        if (
+            req_node is not None
+            and CONFIDENTIALITY_RANK[query.max_confidentiality]
+            > CONFIDENTIALITY_RANK[req_node.confidentiality]
+        ):
+            eff_query = RetrievalQuery(
+                raw_text=query.raw_text,
+                requesting_node_id=query.requesting_node_id,
+                top_k=query.top_k,
+                domain_filter=query.domain_filter,
+                max_confidentiality=req_node.confidentiality,
+                metadata_filters=query.metadata_filters,
+                min_similarity=query.min_similarity,
+            )
 
         emb_model_id = self._resolve_model_id(ModelRole.EMBEDDING, "bge-m3")
         if self._runtime is not None:
             self._runtime.load_model(emb_model_id)
         try:
-            q_vec = self._embedding.embed_text(query.normalized_text)
+            q_vec = self._embedding.embed_text(eff_query.normalized_text)
             vec_hits = self._vector_index.search(
-                query, q_vec, allowed_node_ids=allowed_nodes
+                eff_query, q_vec, allowed_node_ids=allowed_nodes
             )
             lex_hits = self._vector_index.lexical_search(
-                query, allowed_node_ids=allowed_nodes
+                eff_query, allowed_node_ids=allowed_nodes
             )
-            fused = HybridRanker.fuse(vec_hits, lex_hits, top_k=query.top_k)
+            fused = HybridRanker.fuse(vec_hits, lex_hits, top_k=eff_query.top_k)
         finally:
             if self._runtime is not None:
                 self._runtime.unload_model(emb_model_id)
 
         suggested_issues = self._find_suggested_issues(
-            query.requesting_node_id, query.raw_text
+            eff_query.requesting_node_id, eff_query.raw_text
         )
 
         context_pkg, context_text = self._packer.pack(
-            query=query,
+            query=eff_query,
             candidates=fused,
             allowed_node_ids=allowed_nodes,
         )
         if context_pkg.is_empty or not context_text.strip():
             abstain = RAGResponse(
-                query=query,
+                query=eff_query,
                 answer_text="دانش مجاز و کافی در محدوده این گره برای پاسخ به پرسش یافت نشد.",
                 source_references=(),
                 uncertainty_declared=True,
                 uncertainty_reason="هیچ قطعه دانش مرتبطی در محدوده دسترسی گره یافت نشد.",
                 suggested_issue_ids=suggested_issues,
             )
-            self._record_audit_run(query, allowed_nodes, (), abstain)
+            self._record_audit_run(eff_query, allowed_nodes, (), abstain)
             return abstain
 
         assembler = PromptAssembler(self._uow.prompts)
@@ -143,7 +166,7 @@ class RAGApplicationService:
             variables={
                 "node_scope": ",".join(str(n) for n in allowed_nodes),
                 "context": context_text,
-                "query": query.raw_text,
+                "query": eff_query.raw_text,
             },
         )
 
@@ -184,7 +207,13 @@ class RAGApplicationService:
             suggested_issue_ids=suggested_issues,
         )
         self._record_audit_run(
-            query, allowed_nodes, context_pkg.source_references, validated
+            eff_query,
+            allowed_nodes,
+            context_pkg.source_references,
+            validated,
+            model_id=llm_model_id,
+            prompt_id=assembled.prompt_id,
+            prompt_version=assembled.version.tag,
         )
         return validated
 

@@ -18,6 +18,7 @@ from offline_rag.application.services import (  # noqa: E402
     TransferApplicationService,
 )
 from offline_rag.domain.knowledge import MetadataRecord  # noqa: E402
+from offline_rag.domain.model_prompt import ModelRole  # noqa: E402
 from offline_rag.domain.rag import RetrievalQuery  # noqa: E402
 from offline_rag.domain.shared.value_objects import (  # noqa: E402
     LayerIndex,
@@ -33,6 +34,9 @@ from offline_rag.infrastructure import (  # noqa: E402
     InMemoryModelRuntime,
     InMemoryVectorIndex,
     LocalFilesystemDocumentStorage,
+    LocalModelRuntimeAdapter,
+    LocalhostOpenAICompatEmbeddingAdapter,
+    LocalhostOpenAICompatLLMAdapter,
 )
 
 DEFAULT_FIXTURES = REPO_ROOT / "data" / "fixtures"
@@ -51,6 +55,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, default=None)
     parser.add_argument("--reset-db", action="store_true")
     parser.add_argument("--in-memory", action="store_true")
+    parser.add_argument(
+        "--live-local",
+        action="store_true",
+        help="Use LocalhostOpenAICompatEmbeddingAdapter and LocalhostOpenAICompatLLMAdapter from models.yaml.",
+    )
     args = parser.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -69,8 +78,22 @@ def main(argv: list[str] | None = None) -> int:
         storage = LocalFilesystemDocumentStorage(args.out / "vault")
 
     try:
-        emb = DeterministicMockEmbeddingAdapter(dimension=64)
-        runtime = InMemoryModelRuntime(max_concurrent_models=1)
+        if args.live_local:
+            emb_spec = uow.models.get_by_role(ModelRole.EMBEDDING)
+            llm_spec = uow.models.get_by_role(ModelRole.LLM)
+            emb: Any = LocalhostOpenAICompatEmbeddingAdapter(
+                endpoint_url=emb_spec.provider_endpoint if emb_spec else "http://localhost:1235/v1",
+                model_id=emb_spec.model_id if emb_spec else "bge-m3",
+            )
+            llm_live: Any = LocalhostOpenAICompatLLMAdapter(
+                endpoint_url=llm_spec.provider_endpoint if llm_spec else "http://localhost:1235/v1",
+                model_id=llm_spec.model_id if llm_spec else "diba-base",
+            )
+            runtime: Any = LocalModelRuntimeAdapter(allow_cpu_embedding_coexistence=False)
+        else:
+            emb = DeterministicMockEmbeddingAdapter(dimension=64)
+            llm_live = None
+            runtime = InMemoryModelRuntime(max_concurrent_models=1)
         ingestion = DocumentIngestionService(
             uow=uow,
             document_storage=storage,
@@ -94,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         ref_400 = ing_400.chunks[0].citation_reference
 
-        llm_grounded = DeterministicMockLLMAdapter(
+        llm_grounded: Any = llm_live or DeterministicMockLLMAdapter(
             canned_response=json.dumps(
                 {
                     "answer": "بر اساس سیاست آرشیو لایه چهار، نسخه‌های قبلی دانش هرگز حذف نمی‌شوند.",
@@ -163,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         derived_parent_item = uow.knowledge.get_by_id("TRK-P8-PKG-200")
         assert derived_parent_item is not None
         parent_ref = derived_parent_item.active_chunks[0].citation_reference
-        llm_parent = DeterministicMockLLMAdapter(
+        llm_parent: Any = llm_live or DeterministicMockLLMAdapter(
             canned_response=json.dumps(
                 {
                     "answer": "طبق بسته انتقال تاییدشده مرکز پژوهشی ب، وضعیت مطلوب است.",
@@ -175,7 +198,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         rag_parent = RAGApplicationService(
-            uow=uow, vector_index=vec_index, embedding_port=emb, llm_port=llm_parent
+            uow=uow,
+            vector_index=vec_index,
+            embedding_port=emb,
+            llm_port=llm_parent,
+            model_runtime=runtime if args.live_local else None,
         )
         q3 = RetrievalQuery(
             raw_text="گزارش تاییدشده مرکز پژوهشی ب چیست؟",
@@ -215,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             "started_at": started_at,
             "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "persistence_mode": "in_memory" if args.in_memory else "sqlite",
+            "model_mode": "live_local" if args.live_local else "mock",
             "promoted_knowledge_item_id": promoted.item_id,
             "runtime_operations": list(runtime.operations_log),
             "qa_runs": qa_rows,

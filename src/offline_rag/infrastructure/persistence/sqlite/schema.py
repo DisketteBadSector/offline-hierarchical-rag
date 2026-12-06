@@ -591,3 +591,65 @@ MIGRATION_001_STATEMENTS: tuple[str, ...] = (
         ON prompt_templates(prompt_id) WHERE is_active = 1
     """,
 )
+
+MIGRATION_002_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_knowledge_chunks_ad
+    AFTER DELETE ON knowledge_chunks
+    BEGIN
+        DELETE FROM knowledge_chunks_fts WHERE chunk_id = OLD.chunk_id;
+    END
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_chunk_vectors_node_model
+        ON chunk_vectors (owner_node_id, model_id, confidentiality, domain)
+    """,
+    """
+    ALTER TABLE ike_relationships
+        ADD COLUMN source_entity_type TEXT NOT NULL DEFAULT ''
+    """,
+    """
+    ALTER TABLE ike_relationships
+        ADD COLUMN target_entity_type TEXT NOT NULL DEFAULT ''
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_ike_unique_edge
+        ON ike_relationships (node_id, relationship_type, source_entity_id, target_entity_id)
+    """,
+    """
+    ALTER TABLE executors
+        ADD COLUMN executor_type TEXT NOT NULL DEFAULT 'individual'
+    """,
+    """
+    ALTER TABLE executors
+        ADD COLUMN technical_tags_json TEXT NOT NULL DEFAULT '[]'
+    """,
+    """
+    ALTER TABLE executors
+        ADD COLUMN past_issue_ids_json TEXT NOT NULL DEFAULT '[]'
+    """,
+    """
+    ALTER TABLE rag_runs
+        ADD COLUMN model_id TEXT
+    """,
+    """
+    ALTER TABLE rag_runs
+        ADD COLUMN prompt_id TEXT
+    """,
+    """
+    ALTER TABLE rag_runs
+        ADD COLUMN prompt_version TEXT
+    """,
+    """
+    ALTER TABLE proposals
+        ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'
+    """,
+    """
+    ALTER TABLE proposals
+        ADD COLUMN criterion_scores_json TEXT NOT NULL DEFAULT '{}'
+    """,
+    """
+    ALTER TABLE proposals
+        ADD COLUMN created_at TEXT
+    """,
+)

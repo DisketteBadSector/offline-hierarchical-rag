@@ -445,7 +445,10 @@ class InMemoryVectorIndex(VectorIndexPort):
             if allowed_node_ids is not None
             else {query.requesting_node_id}
         )
-        q_tokens = set(query.normalized_text.lower().split())
+        punct = ".,،؛:؟?!()[]{}<>'\"*+^~\\/-"
+        q_tokens = {
+            t.strip(punct) for t in query.normalized_text.lower().split() if t.strip(punct)
+        }
         if not q_tokens:
             return ()
         max_conf_rank = CONFIDENTIALITY_RANK[query.max_confidentiality]
@@ -460,7 +463,9 @@ class InMemoryVectorIndex(VectorIndexPort):
                 continue
             if query.metadata_filters and not meta.matches_filters(query.metadata_filters):
                 continue
-            c_tokens = set(chunk.normalized_text.lower().split())
+            c_tokens = {
+                t.strip(punct) for t in chunk.normalized_text.lower().split() if t.strip(punct)
+            }
             overlap = len(q_tokens & c_tokens)
             if overlap == 0:
                 continue

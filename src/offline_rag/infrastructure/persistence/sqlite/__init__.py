@@ -164,18 +164,26 @@ def _flush_outbox_events(conn: sqlite3.Connection, aggregate: AggregateRoot) -> 
         )
 
 
-def _to_fts_query(text: str) -> str:
+_PERSIAN_QUERY_PUNCT = ".,،؛:؟?!()[]{}<>'\"*+^~\\/-"
+
+
+def _tokenize_persian_query(text: str) -> tuple[str, ...]:
     cleaned = normalize_persian_text(text).replace("\x00", " ")
     if not cleaned:
-        return ""
-    terms: list[str] = []
+        return ()
+    tokens: list[str] = []
     for raw_tok in cleaned.split():
-        stripped = raw_tok.strip(".,،؛:؟?!()[]{}<>'\"*+^~\\/-")
-        if not stripped:
-            continue
-        escaped = stripped.replace('"', '""')
-        terms.append(f'"{escaped}"')
-    return " OR ".join(terms)
+        stripped = raw_tok.strip(_PERSIAN_QUERY_PUNCT)
+        if stripped:
+            tokens.append(stripped)
+    return tuple(tokens)
+
+
+def _to_fts_query(text: str) -> str:
+    tokens = _tokenize_persian_query(text)
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{tok.replace(chr(34), chr(34) * 2)}"' for tok in tokens)
 
 
 class SqliteLayerRepository(LayerRepository):
@@ -779,17 +787,21 @@ class SqliteExecutorRepository(ExecutorRepository):
             self._conn.execute(
                 """
                 INSERT INTO executors (
-                    executor_id, name, node_id, organizational_role,
-                    expertise_domains_json, past_project_ids_json,
-                    authored_knowledge_ids_json, availability_status, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    executor_id, name, node_id, organizational_role, executor_type,
+                    expertise_domains_json, technical_tags_json, past_project_ids_json,
+                    authored_knowledge_ids_json, past_issue_ids_json,
+                    availability_status, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(executor_id) DO UPDATE SET
                     name=excluded.name,
                     node_id=excluded.node_id,
                     organizational_role=excluded.organizational_role,
+                    executor_type=excluded.executor_type,
                     expertise_domains_json=excluded.expertise_domains_json,
+                    technical_tags_json=excluded.technical_tags_json,
                     past_project_ids_json=excluded.past_project_ids_json,
                     authored_knowledge_ids_json=excluded.authored_knowledge_ids_json,
+                    past_issue_ids_json=excluded.past_issue_ids_json,
                     availability_status=excluded.availability_status,
                     metadata_json=excluded.metadata_json
                 """,
@@ -798,10 +810,13 @@ class SqliteExecutorRepository(ExecutorRepository):
                     executor.name,
                     str(executor.node_id),
                     executor.organizational_role,
+                    executor.executor_type.value,
                     json.dumps(list(executor.expertise_domains), ensure_ascii=False),
+                    json.dumps(list(executor.technical_tags), ensure_ascii=False),
                     json.dumps(list(executor.past_project_ids), ensure_ascii=False),
                     json.dumps(list(executor.authored_knowledge_ids), ensure_ascii=False),
-                    executor.availability_status,
+                    json.dumps(list(executor.past_issue_ids), ensure_ascii=False),
+                    executor.availability_status.value,
                     json.dumps(dict(executor.metadata), ensure_ascii=False),
                 ),
             )
@@ -814,9 +829,12 @@ class SqliteExecutorRepository(ExecutorRepository):
             name=row["name"],
             node_id=NodeIdentifier(row["node_id"]),
             organizational_role=row["organizational_role"],
+            executor_type=row["executor_type"],
             expertise_domains=json.loads(row["expertise_domains_json"]),
+            technical_tags=json.loads(row["technical_tags_json"]),
             past_project_ids=json.loads(row["past_project_ids_json"]),
             authored_knowledge_ids=json.loads(row["authored_knowledge_ids_json"]),
+            past_issue_ids=json.loads(row["past_issue_ids_json"]),
             availability_status=row["availability_status"],
             metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else None,
         )
@@ -862,11 +880,7 @@ class SqliteIKERepository(IKERepository):
                     target_entity_id, confidence, created_in_version_seq,
                     created_in_version_tag, evidence_reference
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(relationship_id) DO UPDATE SET
-                    node_id=excluded.node_id,
-                    relationship_type=excluded.relationship_type,
-                    source_entity_id=excluded.source_entity_id,
-                    target_entity_id=excluded.target_entity_id,
+                ON CONFLICT(node_id, relationship_type, source_entity_id, target_entity_id) DO UPDATE SET
                     confidence=excluded.confidence,
                     created_in_version_seq=excluded.created_in_version_seq,
                     created_in_version_tag=excluded.created_in_version_tag,
@@ -1614,6 +1628,7 @@ class SqliteVectorIndex(VectorIndexPort):
         query: RetrievalQuery,
         query_vector: Sequence[float],
         allowed_node_ids: Sequence[NodeIdentifier] | None = None,
+        model_id: str | None = None,
     ) -> Sequence[RetrievedChunk]:
         q_arr = np.asarray(query_vector, dtype=np.float32)
         if q_arr.ndim != 1 or q_arr.size == 0:
@@ -1630,11 +1645,12 @@ class SqliteVectorIndex(VectorIndexPort):
         if not allowed_strs:
             return ()
 
+        eff_model_id = model_id or self._default_model_id
         req_layer = self._resolve_requesting_layer(query.requesting_node_id)
         allowed_confs = _allowed_confidentialities(query.max_confidentiality)
         node_ph = ",".join("?" for _ in allowed_strs)
         conf_ph = ",".join("?" for _ in allowed_confs)
-        params: list[Any] = [*allowed_strs, *allowed_confs]
+        params: list[Any] = [eff_model_id, *allowed_strs, *allowed_confs]
         domain_clause = ""
         if query.domain_filter:
             domain_clause = " AND cv.domain = ?"
@@ -1652,6 +1668,7 @@ class SqliteVectorIndex(VectorIndexPort):
             JOIN knowledge_chunks kc ON kc.chunk_id = cv.chunk_id
             JOIN knowledge_items ki ON ki.item_id = kc.source_item_id
             WHERE kc.is_active = 1
+              AND cv.model_id = ?
               AND cv.owner_node_id IN ({node_ph})
               AND cv.confidentiality IN ({conf_ph})
               {domain_clause}
@@ -1751,7 +1768,7 @@ class SqliteVectorIndex(VectorIndexPort):
             params,
         ).fetchall()
 
-        q_tokens = set(query.normalized_text.split())
+        q_tokens = set(_tokenize_persian_query(query.normalized_text))
         results: list[RetrievedChunk] = []
         for r in rows:
             if not self._scope_allows_retrieval(r, req_node_str, req_layer):
@@ -1763,8 +1780,9 @@ class SqliteVectorIndex(VectorIndexPort):
                 continue
             raw_bm25 = abs(float(r["rank_score"]))
             bm25_norm = raw_bm25 / (1.0 + raw_bm25)
+            c_tokens = set(_tokenize_persian_query(chunk.normalized_text))
             tok_cov = (
-                len(q_tokens & set(chunk.normalized_text.split())) / len(q_tokens)
+                len(q_tokens & c_tokens) / len(q_tokens)
                 if q_tokens
                 else 0.0
             )

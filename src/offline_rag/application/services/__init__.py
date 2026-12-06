@@ -448,12 +448,14 @@ class TransferApplicationService:
         return self._csv_exporter.export_package(package)
 
 
+from offline_rag.application.services.executor_application_service import ExecutorApplicationService  # noqa: E402
 from offline_rag.application.services.rag_application_service import RAGApplicationService  # noqa: E402
 
 __all__ = [
     "DeduplicationPolicy",
     "DocumentIngestionResult",
     "DocumentIngestionService",
+    "ExecutorApplicationService",
     "HierarchyApplicationService",
     "IssueApplicationService",
     "IssueCreationResult",

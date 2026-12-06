@@ -596,15 +596,16 @@ def test_sqlite_migration_checksum_tamper_extensibility_and_failed_open_closes_h
     db_path = tmp_path / "mig_guard.db"
     uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
     try:
+        next_ver = max(m.version for m in MIGRATIONS) + 1
         ext_mig = MigrationSpec(
-            version=2,
-            name="002_phase16_extensibility_probe",
+            version=next_ver,
+            name="003_phase16_extensibility_probe",
             statements=(
                 "CREATE TABLE IF NOT EXISTS phase16_audit_notes (note_id TEXT PRIMARY KEY, body TEXT NOT NULL)",
             ),
         )
         apply_migrations(uow.connection, migrations=(*MIGRATIONS, ext_mig))
-        assert uow.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert uow.connection.execute("PRAGMA user_version").fetchone()[0] == next_ver
         uow.connection.execute(
             "UPDATE schema_migrations SET checksum = 'tampered_checksum' WHERE version = 1"
         )
@@ -1337,5 +1338,190 @@ def test_sqlite_phase9_to_16_columns_subissue_upsert_and_knowledge_scope_enforce
             q_layer2, emb.embed_text(q_layer2.normalized_text), allowed_node_ids=allowed_nodes
         ) == ()
         assert uow.vector_index.lexical_search(q_layer2, allowed_node_ids=allowed_nodes) == ()
+    finally:
+        uow.close()
+
+
+def test_migration_002_upgrades_v1_db_and_enforces_fts_delete_and_ike_uniqueness(
+    tmp_path: Path,
+) -> None:
+    from offline_rag.infrastructure.persistence.sqlite.migrations import (
+        MIGRATIONS,
+        apply_migrations,
+    )
+
+    db_path = tmp_path / "upgrade_v1_to_v2.db"
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        apply_migrations(conn, migrations=(MIGRATIONS[0],))
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    try:
+        assert uow.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        for table_name, expected_cols in (
+            ("executors", {"executor_type", "technical_tags_json", "past_issue_ids_json"}),
+            ("rag_runs", {"model_id", "prompt_id", "prompt_version"}),
+            ("ike_relationships", {"source_entity_type", "target_entity_type"}),
+            ("proposals", {"metadata_json", "criterion_scores_json", "created_at"}),
+        ):
+            cols = {
+                str(r["name"])
+                for r in uow.connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+            }
+            assert expected_cols.issubset(cols), f"{table_name} missing {expected_cols - cols}"
+
+        v1 = VersionTag.initial()
+        meta = MetadataRecord(
+            domain="آرشیو",
+            node_id=NodeIdentifier("N-200"),
+            document_type="pdf",
+            confidentiality="internal",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        chk = KnowledgeChunk(
+            chunk_id="M2-K:v1:chk-0000",
+            source_item_id="M2-K",
+            version_tag=v1,
+            sequence_index=0,
+            text="محتوای آزمایشی برای تست تریگر حذف FTS5",
+            inherited_metadata=meta,
+            source_reference=SourceReference("M2-K", "v1", DocumentFormat.PDF),
+        )
+        item = KnowledgeItem(
+            item_id="M2-K",
+            title="تست حذف FTS5",
+            scope=KnowledgeScope(owner_node_id=NodeIdentifier("N-200"), confidentiality="internal"),
+            metadata=meta,
+            initial_content_hash="h-m2k",
+            initial_chunks=(chk,),
+        )
+        emb = DeterministicMockEmbeddingAdapter(dimension=64)
+        with uow:
+            uow.knowledge.save(item)
+            uow.vector_index.index_chunk(chk, emb.embed_text(chk.text))
+            uow.commit()
+
+        assert (
+            uow.connection.execute(
+                "SELECT COUNT(*) FROM knowledge_chunks_fts WHERE chunk_id = ?",
+                ("M2-K:v1:chk-0000",),
+            ).fetchone()[0]
+            == 1
+        )
+        with uow:
+            uow.connection.execute(
+                "DELETE FROM knowledge_chunks WHERE chunk_id = ?", ("M2-K:v1:chk-0000",)
+            )
+            uow.commit()
+        assert (
+            uow.connection.execute(
+                "SELECT COUNT(*) FROM knowledge_chunks_fts WHERE chunk_id = ?",
+                ("M2-K:v1:chk-0000",),
+            ).fetchone()[0]
+            == 0
+        )
+
+        with uow:
+            uow.ike.save(
+                IKERelationship(
+                    relationship_id="IKE-DUP-1",
+                    node_id=NodeIdentifier("N-200"),
+                    relationship_type=IKERelationshipType.ISSUE_RELATED_TO_KNOWLEDGE,
+                    source_entity_id="ISS-X",
+                    target_entity_id="M2-K",
+                    confidence=SimilarityScore(0.75),
+                    created_in_version=v1,
+                    evidence_reference="M2-K@v1:c0",
+                )
+            )
+            uow.ike.save(
+                IKERelationship(
+                    relationship_id="IKE-DUP-2",
+                    node_id=NodeIdentifier("N-200"),
+                    relationship_type=IKERelationshipType.ISSUE_RELATED_TO_KNOWLEDGE,
+                    source_entity_id="ISS-X",
+                    target_entity_id="M2-K",
+                    confidence=SimilarityScore(0.92),
+                    created_in_version=v1,
+                    evidence_reference="M2-K@v1:c0",
+                )
+            )
+            uow.commit()
+
+        edges = uow.ike.list_by_node(NodeIdentifier("N-200"))
+        assert len(edges) == 1
+        assert edges[0].confidence.value == 0.92
+    finally:
+        uow.close()
+
+
+def test_sqlite_vector_index_filters_by_model_id_across_dimensions(tmp_path: Path) -> None:
+    db_path = tmp_path / "multi_emb.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    try:
+        v1 = VersionTag.initial()
+        meta = MetadataRecord(
+            domain="فنی",
+            node_id=NodeIdentifier("N-200"),
+            document_type="pdf",
+            confidentiality="internal",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        c_bge = KnowledgeChunk(
+            chunk_id="EMB-1:v1:chk-0000",
+            source_item_id="EMB-1",
+            version_tag=v1,
+            sequence_index=0,
+            text="سند اول با مدل bge-m3",
+            inherited_metadata=meta,
+            source_reference=SourceReference("EMB-1", "v1", DocumentFormat.PDF),
+        )
+        c_alt = KnowledgeChunk(
+            chunk_id="EMB-2:v1:chk-0000",
+            source_item_id="EMB-2",
+            version_tag=v1,
+            sequence_index=0,
+            text="سند دوم با مدل جایگزین",
+            inherited_metadata=meta,
+            source_reference=SourceReference("EMB-2", "v1", DocumentFormat.PDF),
+        )
+        item1 = KnowledgeItem(
+            item_id="EMB-1",
+            title="سند اول",
+            scope=KnowledgeScope(owner_node_id=NodeIdentifier("N-200"), confidentiality="internal"),
+            metadata=meta,
+            initial_content_hash="h-e1",
+            initial_chunks=(c_bge,),
+        )
+        item2 = KnowledgeItem(
+            item_id="EMB-2",
+            title="سند دوم",
+            scope=KnowledgeScope(owner_node_id=NodeIdentifier("N-200"), confidentiality="internal"),
+            metadata=meta,
+            initial_content_hash="h-e2",
+            initial_chunks=(c_alt,),
+        )
+        emb_64 = DeterministicMockEmbeddingAdapter(dimension=64)
+        emb_32 = DeterministicMockEmbeddingAdapter(dimension=32)
+        with uow:
+            uow.knowledge.save(item1)
+            uow.knowledge.save(item2)
+            uow.vector_index.index_chunk(c_bge, emb_64.embed_text(c_bge.text), model_id="bge-m3")
+            uow.vector_index.index_chunk(c_alt, emb_32.embed_text(c_alt.text), model_id="alt-emb")
+            uow.commit()
+
+        q = RetrievalQuery(
+            raw_text="سند اول با مدل",
+            requesting_node_id=NodeIdentifier("N-200"),
+            min_similarity=SimilarityScore(0.0),
+        )
+        hits = uow.vector_index.search(q, emb_64.embed_text(q.normalized_text), model_id="bge-m3")
+        assert [h.chunk.source_item_id for h in hits] == ["EMB-1"]
     finally:
         uow.close()

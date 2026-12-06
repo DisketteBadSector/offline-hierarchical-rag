@@ -28,3 +28,14 @@
    - پشتیبانی از دسترسی گره والد به فرزندان `KNOWLEDGE_SOURCE` لایه ۴ (مانند دسترسی `N-200` به `N-400`) و پاسخ‌گویی گره‌های لایه ۰ و ۱ بر روی خلاصه بسته‌های انتقال تاییدشده زیرمجموعه‌ها.
    - **مدار قطع عدم قطعیت (`Abstention Circuit-Breaker`):** در صورت خالی بودن زمینه بازیابی‌شده، بدون بارگذاری یا فراخوانی `diba-base` پاسخ مستند به کمبود دانش برمی‌گرداند و رکورد ممیزی را در جدول `rag_runs` ثبت می‌کند.
    - امکان ارتقای پاسخ معتبر به قلم دانش مشتق‌شده خردسازی‌شده از طریق `promote_response_to_knowledge`.
+
+
+---
+
+## ۳. سخت‌سازی فاز ۸ و یکپارچه‌سازی اسکیمای ۱۶ فازی (`MIGRATION_002`)
+
+1. **یکپارچه‌سازی SQLite (`MIGRATION_002`)** در [`schema.py`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/infrastructure/persistence/sqlite/schema.py) و [`migrations.py`](file:///d:/git2/offlline-hierarchical-rag/src/offline_rag/infrastructure/persistence/sqlite/migrations.py):
+   - افزودن تریگر `trg_knowledge_chunks_ad` برای پاک‌سازی خودکار `knowledge_chunks_fts` پس از حذف قطعه دانش، فیلتر `cv.model_id` در `SqliteVectorIndex.search` برای جلوگیری از تداخل ابعاد مدل‌های مختلف Embedding، قید یکتایی یال `ux_ike_unique_edge` در `ike_relationships`، و تکمیل ستون‌های `executors`، `rag_runs` (`model_id`, `prompt_id`, `prompt_version`) و `proposals`.
+2. **سخت‌سازی هسته RAG و اتصال مدل محلی:**
+   - محدودسازی (`clamp`) سقف محرمانگی `RetrievalQuery` به `node.confidentiality` گره درخواست‌کننده در `RAGApplicationService.answer_query`.
+   - یکسان‌سازی حذف علائم نگارشی فارسی در `_tokenize_persian_query` و `lexical_search`، و افزودن فلگ `--live-local` به [`scripts/run_phase8_rag.py`](file:///d:/git2/offlline-hierarchical-rag/scripts/run_phase8_rag.py) برای اتصال مستقیم به مدل‌های محلی تعریف‌شده در `models.yaml`.

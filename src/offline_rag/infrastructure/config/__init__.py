@@ -7,6 +7,7 @@ from typing import Any, Sequence
 
 import yaml
 
+from offline_rag.domain.executor import Executor
 from offline_rag.domain.model_prompt import (
     CitationPolicy,
     ExpectedOutputFormat,
@@ -347,6 +348,46 @@ class FixtureConfigLoader:
         return tuple(specs)
 
     @staticmethod
+    def load_executors(executors_yaml_path: Path) -> tuple[Executor, ...]:
+        """Load and validate executors.yaml into Executor domain aggregates."""
+        raw = load_yaml_dict(executors_yaml_path)
+        items = raw.get("executors", [])
+        if not isinstance(items, list):
+            raise DomainValidationError(f"Expected 'executors' list in {executors_yaml_path}")
+
+        executors: list[Executor] = []
+        for ex_item in items:
+            raw_meta = ex_item.get("metadata")
+            meta = (
+                {str(k): str(v) for k, v in raw_meta.items()}
+                if isinstance(raw_meta, dict)
+                else None
+            )
+            executors.append(
+                Executor(
+                    executor_id=str(ex_item["executorId"]),
+                    name=str(ex_item["name"]),
+                    node_id=NodeIdentifier(str(ex_item["nodeId"])),
+                    organizational_role=str(ex_item["organizationalRole"]),
+                    executor_type=str(ex_item.get("executorType", "individual")),
+                    expertise_domains=tuple(
+                        str(d) for d in ex_item.get("expertiseDomains", [])
+                    ),
+                    technical_tags=tuple(str(t) for t in ex_item.get("technicalTags", [])),
+                    past_project_ids=tuple(
+                        str(p) for p in ex_item.get("pastProjectIds", [])
+                    ),
+                    authored_knowledge_ids=tuple(
+                        str(k) for k in ex_item.get("authoredKnowledgeIds", [])
+                    ),
+                    past_issue_ids=tuple(str(i) for i in ex_item.get("pastIssueIds", [])),
+                    availability_status=str(ex_item.get("availabilityStatus", "available")),
+                    metadata=meta,
+                )
+            )
+        return tuple(executors)
+
+    @staticmethod
     def load_prompt_registry(
         prompts_path: Path | None = None,
     ) -> YamlPromptTemplateRepository:
@@ -362,6 +403,12 @@ class FixtureConfigLoader:
             layers_yaml_path=fixtures_dir / "layers.yaml",
         )
         models = FixtureConfigLoader.load_models_registry(fixtures_dir / "models.yaml")
+        executors_path = fixtures_dir / "executors.yaml"
+        executors: Sequence[Executor] = (
+            FixtureConfigLoader.load_executors(executors_path)
+            if executors_path.exists()
+            else ()
+        )
 
         resolved_prompts_dir = (
             prompts_dir
@@ -380,6 +427,8 @@ class FixtureConfigLoader:
                 uow.layers.save_layer(lyr)
             for nd in sorted(nodes, key=lambda n: n.layer_index.value):
                 uow.nodes.save(nd)
+            for ex in executors:
+                uow.executors.save(ex)
             for m in models:
                 uow.models.save(m)
             for pt in prompt_templates:

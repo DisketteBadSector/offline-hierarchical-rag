@@ -7,7 +7,10 @@ from typing import Sequence
 
 from offline_rag.domain.shared.base import utc_now
 from offline_rag.domain.shared.errors import DomainValidationError
-from offline_rag.infrastructure.persistence.sqlite.schema import MIGRATION_001_STATEMENTS
+from offline_rag.infrastructure.persistence.sqlite.schema import (
+    MIGRATION_001_STATEMENTS,
+    MIGRATION_002_STATEMENTS,
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,11 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         version=1,
         name="001_16phase_core_schema",
         statements=MIGRATION_001_STATEMENTS,
+    ),
+    MigrationSpec(
+        version=2,
+        name="002_16phase_schema_hardening",
+        statements=MIGRATION_002_STATEMENTS,
     ),
 )
 

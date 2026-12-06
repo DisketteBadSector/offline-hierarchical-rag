@@ -13,7 +13,7 @@ from offline_rag.application.services import (
 )
 from offline_rag.domain.knowledge import MetadataRecord
 from offline_rag.domain.rag import RetrievalQuery
-from offline_rag.domain.shared.errors import DomainValidationError
+from offline_rag.domain.shared.errors import DomainValidationError, InvariantViolationError
 from offline_rag.domain.shared.value_objects import (
     LayerIndex,
     NodeIdentifier,
@@ -227,3 +227,243 @@ def test_rag_service_layer4_access_sequential_vram_audit_and_promotion(tmp_path:
         assert resp_100.source_references == (parent_ref,)
     finally:
         uow.close()
+
+
+def test_rag_clamps_query_confidentiality_to_node_ceiling(tmp_path: Path) -> None:
+    from offline_rag.domain.knowledge import (
+        DocumentFormat,
+        KnowledgeChunk,
+        KnowledgeItem,
+        SourceReference,
+    )
+    from offline_rag.domain.shared.value_objects import KnowledgeScope
+
+    db_path = tmp_path / "clamp_conf.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    emb = DeterministicMockEmbeddingAdapter(dimension=64)
+    try:
+        v1 = VersionTag.initial()
+        meta_restricted = MetadataRecord(
+            domain="پژوهش نرم‌افزار",
+            node_id=NodeIdentifier("N-200"),
+            document_type="pdf",
+            confidentiality="restricted",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        chk = KnowledgeChunk(
+            chunk_id="RESTR-1:v1:chk-0000",
+            source_item_id="RESTR-1",
+            version_tag=v1,
+            sequence_index=0,
+            text="گزارش محرمانه محدود برای تست سقف محرمانگی گره",
+            inherited_metadata=meta_restricted,
+            source_reference=SourceReference("RESTR-1", "v1", DocumentFormat.PDF),
+        )
+        item = KnowledgeItem(
+            item_id="RESTR-1",
+            title="سند محدود",
+            scope=KnowledgeScope(
+                owner_node_id=NodeIdentifier("N-200"),
+                confidentiality="restricted",
+            ),
+            metadata=meta_restricted,
+            initial_content_hash="h-restr-1",
+            initial_chunks=(chk,),
+        )
+        with uow:
+            uow.knowledge.save(item)
+            uow.vector_index.index_chunk(chk, emb.embed_text(chk.text))
+            uow.commit()
+
+        llm = DeterministicMockLLMAdapter(canned_response='{"answer":"ok"}')
+        rag_svc = RAGApplicationService(
+            uow=uow, vector_index=uow.vector_index, embedding_port=emb, llm_port=llm
+        )
+        # N-200 itself has confidentiality='internal'; querying with 'confidential' must clamp to 'internal'
+        q = RetrievalQuery(
+            raw_text="گزارش محرمانه محدود چیست؟",
+            requesting_node_id=NodeIdentifier("N-200"),
+            top_k=3,
+            max_confidentiality="confidential",
+            min_similarity=SimilarityScore(0.0),
+        )
+        resp = rag_svc.answer_query(q)
+        assert resp.uncertainty_declared is True
+        assert resp.source_references == ()
+        assert len(llm.call_history) == 0
+    finally:
+        uow.close()
+
+
+def test_lexical_search_handles_persian_punctuation_in_query(tmp_path: Path) -> None:
+    from offline_rag.domain.knowledge import (
+        DocumentFormat,
+        KnowledgeChunk,
+        KnowledgeItem,
+        SourceReference,
+    )
+    from offline_rag.domain.shared.value_objects import KnowledgeScope
+
+    db_path = tmp_path / "lex_punct.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    emb = DeterministicMockEmbeddingAdapter(dimension=64)
+    try:
+        v1 = VersionTag.initial()
+        meta = MetadataRecord(
+            domain="پژوهش نرم‌افزار",
+            node_id=NodeIdentifier("N-200"),
+            document_type="pdf",
+            confidentiality="internal",
+            initial_version_tag=v1,
+            active_version_tag=v1,
+        )
+        chk = KnowledgeChunk(
+            chunk_id="LEX-1:v1:chk-0000",
+            source_item_id="LEX-1",
+            version_tag=v1,
+            sequence_index=0,
+            text="سیاست نسخه‌بندی چیست و چگونه اجرا می‌شود",
+            inherited_metadata=meta,
+            source_reference=SourceReference("LEX-1", "v1", DocumentFormat.PDF),
+        )
+        item = KnowledgeItem(
+            item_id="LEX-1",
+            title="تست نگارش فارسی",
+            scope=KnowledgeScope(owner_node_id=NodeIdentifier("N-200"), confidentiality="internal"),
+            metadata=meta,
+            initial_content_hash="h-lex-1",
+            initial_chunks=(chk,),
+        )
+        with uow:
+            uow.knowledge.save(item)
+            uow.vector_index.index_chunk(chk, emb.embed_text(chk.text))
+            uow.commit()
+
+        q_plain = RetrievalQuery(
+            raw_text="سیاست نسخه‌بندی چیست",
+            requesting_node_id=NodeIdentifier("N-200"),
+        )
+        q_punct = RetrievalQuery(
+            raw_text="سیاست، نسخه‌بندی چیست؟",
+            requesting_node_id=NodeIdentifier("N-200"),
+        )
+        hits_plain = uow.vector_index.lexical_search(q_plain)
+        hits_punct = uow.vector_index.lexical_search(q_punct)
+        assert len(hits_plain) == 1 and len(hits_punct) == 1
+        assert hits_punct[0].similarity.value == hits_plain[0].similarity.value
+    finally:
+        uow.close()
+
+
+def test_rag_records_model_and_prompt_version_and_handles_non_json_and_ungrounded_promotion(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "audit_fallback.db"
+    uow = FixtureConfigLoader.bootstrap_sqlite_uow(db_path, FIXTURES_DIR)
+    emb = DeterministicMockEmbeddingAdapter(dimension=64)
+    try:
+        v1 = VersionTag.initial()
+        ing = DocumentIngestionService(
+            uow=uow, vector_index=uow.vector_index, embedding_port=emb
+        )
+        ing.ingest_file(
+            file_path=SAMPLES_DIR / "pdf" / "versioning-and-confidentiality-policy.pdf",
+            owner_node_id=NodeIdentifier("N-400"),
+            metadata=MetadataRecord(
+                domain="مخزن دانش",
+                node_id=NodeIdentifier("N-400"),
+                document_type="pdf",
+                confidentiality="internal",
+                initial_version_tag=v1,
+                active_version_tag=v1,
+            ),
+            document_id="AUD-400",
+        )
+
+        llm_bad = DeterministicMockLLMAdapter(canned_response="این یک پاسخ متنی بدون JSON است.")
+        rag_svc = RAGApplicationService(
+            uow=uow, vector_index=uow.vector_index, embedding_port=emb, llm_port=llm_bad
+        )
+        q = RetrievalQuery(
+            raw_text="سیاست نسخه‌بندی دانش چیست؟",
+            requesting_node_id=NodeIdentifier("N-200"),
+            top_k=3,
+            max_confidentiality="internal",
+        )
+        resp = rag_svc.answer_query(q)
+        assert resp.uncertainty_declared is True
+        assert resp.source_references == ()
+
+        row = uow.connection.execute(
+            "SELECT model_id, prompt_id, prompt_version FROM rag_runs LIMIT 1"
+        ).fetchone()
+        assert row is not None
+        assert row["model_id"] == "diba-base"
+        assert row["prompt_id"] == "PRM-QA"
+        assert row["prompt_version"] == "1.0.0"
+
+        with pytest.raises(InvariantViolationError):
+            rag_svc.promote_response_to_knowledge(
+                item_id="BAD-PROMOTE",
+                title="نباید ثبت شود",
+                response=resp,
+                domain="مخزن دانش",
+            )
+    finally:
+        uow.close()
+
+
+def test_localhost_adapters_generate_embed_and_block_302_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    llm = LocalhostOpenAICompatLLMAdapter(
+        endpoint_url="http://127.0.0.1:1235/v1", model_id="diba-base"
+    )
+    emb = LocalhostOpenAICompatEmbeddingAdapter(
+        endpoint_url="http://localhost:1235/v1", model_id="bge-m3"
+    )
+
+    monkeypatch.setattr(
+        llm._session,
+        "post",
+        lambda *a, **kw: _FakeResponse(
+            200, {"choices": [{"message": {"content": '{"answer": "ok"}'}}]}
+        ),
+    )
+    assert llm.generate("sys", "usr") == '{"answer": "ok"}'
+
+    monkeypatch.setattr(
+        emb._session,
+        "post",
+        lambda *a, **kw: _FakeResponse(
+            200,
+            {
+                "data": [
+                    {"index": 1, "embedding": [0.3, 0.4]},
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                ]
+            },
+        ),
+    )
+    assert emb.embed_batch(["a", "b"]) == ((0.1, 0.2), (0.3, 0.4))
+
+    monkeypatch.setattr(llm._session, "post", lambda *a, **kw: _FakeResponse(302, {}))
+    with pytest.raises(DomainValidationError, match="redirect"):
+        llm.generate("sys", "usr")
+
+    monkeypatch.setattr(emb._session, "post", lambda *a, **kw: _FakeResponse(302, {}))
+    with pytest.raises(DomainValidationError, match="redirect"):
+        emb.embed_batch(["a"])

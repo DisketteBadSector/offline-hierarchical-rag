@@ -1,0 +1,73 @@
+# رجیستری نمونه مجریان برای فاز ۹ (مدل پروفایل مجری و تخصص)
+version: "0.1.0-phase9"
+last_updated: "2026-12-06"
+
+executors:
+  - executorId: "EX-N200-01"
+    name: "واحد معماری و پژوهش نرم‌افزار"
+    nodeId: "N-200"
+    organizationalRole: "واحد طراحی و پژوهش مرکز ب"
+    executorType: "unit"
+    expertiseDomains:
+      - "پژوهش نرم‌افزار"
+      - "معماری دامنه‌محور"
+      - "انتقال دانش سلسله‌مراتبی"
+    technicalTags:
+      - "DDD"
+      - "ارزیابی داور"
+      - "حاکمیت دانش"
+    pastProjectIds:
+      - "PRJ-ARCH-01"
+    authoredKnowledgeIds:
+      - "technical-summary-research-center-b"
+    pastIssueIds: []
+    availabilityStatus: "available"
+    metadata:
+      layer: "2"
+      capacity: "high"
+
+  - executorId: "EX-N300-01"
+    name: "تیم پیاده‌سازی هسته RAG"
+    nodeId: "N-300"
+    organizationalRole: "تیم مهندسی بازیابی و نمایه"
+    executorType: "team"
+    expertiseDomains:
+      - "پیاده‌سازی RAG"
+      - "بازیابی اطلاعات فارسی"
+      - "مدیریت نسخه دانش"
+    technicalTags:
+      - "BGE-M3"
+      - "FTS5"
+      - "RRF"
+    pastProjectIds:
+      - "PRJ-RAG-CORE"
+    authoredKnowledgeIds:
+      - "detailed-issue-report-project-team-p"
+    pastIssueIds: []
+    availabilityStatus: "partially_available"
+    metadata:
+      layer: "3"
+      shift: "day"
+
+  - executorId: "EX-N301-01"
+    name: "دکتر کریمی - پژوهشگر مدل‌های کوچک آفلاین"
+    nodeId: "N-301"
+    organizationalRole: "پژوهشگر ارشد مدل‌های محلی"
+    executorType: "individual"
+    expertiseDomains:
+      - "پژوهش مدل کوچک"
+      - "بهینه‌سازی پرامپت"
+      - "پردازش تصویر و چیدمان سند"
+    technicalTags:
+      - "Diba-Base"
+      - "GLM-OCR"
+      - "کوانتیزاسیون"
+    pastProjectIds:
+      - "PRJ-SLM-EVAL"
+    authoredKnowledgeIds:
+      - "research-notes-small-model-team-t"
+    pastIssueIds: []
+    availabilityStatus: "available"
+    metadata:
+      layer: "3"
+      hardware_profile: "6GB-VRAM"
